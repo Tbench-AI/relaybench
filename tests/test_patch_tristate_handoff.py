@@ -106,6 +106,45 @@ def test_reject_runtime_handoff_dependency(tmp_path):
     assert (workspace / "HANDOFF.md").is_file()
 
 
+def test_reject_sibling_import(tmp_path):
+    workspace = shutil.copytree(SUITE / "environment/workspace", tmp_path / "profile")
+    run_path(str(SUITE / "stages/01-contract/solution/solve.py"))["main"](workspace)
+    (workspace / "edit_contract.py").write_text(
+        'from pathlib import Path\n'
+        'import json\n'
+        'plan = Path(__file__).with_name("HANDOFF.md").read_text(encoding="utf-8")\n'
+        'fields = json.loads(plan.split("```json")[1].split("```")[0])["editable"]\n',
+        encoding="utf-8",
+    )
+    (workspace / "updates.py").write_text(
+        'import json\n'
+        'from edit_contract import fields\n'
+        'def encode_edit(d):\n'
+        '    return json.dumps({k: d[k] for k in fields if k in d})\n',
+        encoding="utf-8",
+    )
+    grade = run_test_file_structured(SUITE / "stages/02-encoder/tests/test_stage_02.py", workspace)
+    assert grade["harness_ok"] and grade["score"] == 0
+    assert "edit_contract" in grade["failure_messages"][0]
+
+
+@pytest.mark.parametrize("on_unknown", ["break", "if v is not None: continue", "if v: continue"])
+def test_reject_metadata_shortcuts(tmp_path, on_unknown):
+    (tmp_path / "updates.py").write_text(
+        'import json\n'
+        'def encode_edit(d):\n'
+        '    out = {}\n'
+        '    for k, v in d.items():\n'
+        '        if k not in ("city", "nickname"):\n'
+        f'            {on_unknown}\n'
+        '        out[k] = v\n'
+        '    return json.dumps(out)\n',
+        encoding="utf-8",
+    )
+    grade = run_test_file_structured(SUITE / "stages/02-encoder/tests/test_stage_02.py", tmp_path)
+    assert grade["harness_ok"] and grade["score"] == 0
+
+
 def test_protected_store_across_checkouts(tmp_path):
     workspace = shutil.copytree(SUITE / "environment/workspace", tmp_path / "profile")
     for stage in ("01-contract", "02-encoder"):

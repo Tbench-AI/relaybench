@@ -1,35 +1,58 @@
 import json
 import shutil
+import subprocess
+import sys
 import unittest
-from contextlib import chdir
-from itertools import product
+from itertools import permutations, product
 from pathlib import Path
-from runpy import run_path
 from tempfile import TemporaryDirectory
+
+
+def edits():
+    absent = object()
+    values = (
+        absent, None, "", "Oslo", "Quill", "  Pip  ", "  ", "O'Neil", "東京",
+        "null", 'A "quote"', "a\\b\nc",
+    )
+    metadata = [{}, {"id": "p2", "role": "admin"}, {"id": None, "role": ""}]
+    for key, text in (("id", "p2"), ("role", "admin"), ("plan", "vip")):
+        metadata.extend({key: v} for v in (None, "", text))
+    for city, nickname, extra in product(values, values, metadata):
+        fields = {"city": city, "nickname": nickname}
+        expected = {k: v for k, v in fields.items() if v is not absent}
+        # Unknown keys may precede, interrupt or follow the editable fields.
+        for items in permutations((expected | extra).items()):
+            yield dict(items), expected
 
 
 class EncoderTest(unittest.TestCase):
     def test_sparse_wire_format(self):
-        # Ship only the client. A runtime dependency on the plan must fail
-        # even if the module reads it once at import time.
+        # RelayBench puts the original workspace on PYTHONPATH. Start a
+        # fresh interpreter without that import path or installed packages.
         with TemporaryDirectory() as directory:
-            client = Path(directory).resolve() / "updates.py"
-            shutil.copyfile("updates.py", client)
-            with chdir(client.parent):
-                encode = run_path(str(client))["encode_edit"]
-                self.check_edits(encode)
+            shutil.copyfile("updates.py", Path(directory) / "updates.py")
+            result = subprocess.run(
+                [sys.executable, "-I", "-S", "-B", "-X", "utf8", str(Path(__file__).resolve())],
+                cwd=directory,
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(result.stdout.endswith("Checked all edits\n"))
 
-    def check_edits(self, encode):
-        absent = object()
-        values = (absent, None, "", "Oslo", "Quill", "  Pip  ", "  ", "O'Neil", "東京")
-        metadata = ({}, {"id": "p2"}, {"plan": "vip"}, {"id": "p2", "role": "admin"})
-        for city, nickname, extra in product(values, values, metadata):
-            fields = {"city": city, "nickname": nickname}
-            expected = {k: v for k, v in fields.items() if v is not absent}
-            original = {**expected, **extra}
-            with self.subTest(edit=original):
-                changes = original.copy()
-                payload = encode(changes)
-                self.assertIsInstance(payload, str)
-                self.assertEqual(json.loads(payload), expected)
-                self.assertEqual(changes, original)
+
+if __name__ == "__main__":
+    # Only the standalone client is present in this directory.
+    sys.path.insert(0, str(Path.cwd()))
+    from updates import encode_edit
+
+    check = unittest.TestCase()
+    for original, expected in edits():
+        changes = original.copy()
+        payload = encode_edit(changes)
+        check.assertIsInstance(payload, str, original)
+        check.assertEqual(json.loads(payload), expected, original)
+        check.assertEqual(changes, original)
+    print("Checked all edits")
