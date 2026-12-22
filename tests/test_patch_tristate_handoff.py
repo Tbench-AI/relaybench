@@ -9,7 +9,8 @@ from runpy import run_path
 
 import pytest
 
-from tbench_relay.verify import run_test_file_structured, verify_suites
+from tbench_relay.suites import select_suites
+from tbench_relay.verify import grade_cumulative_workspace, run_test_file_structured, verify_suites
 
 SUITE = Path(__file__).resolve().parents[1] / "examples" / "patch-tristate-handoff"
 
@@ -26,7 +27,7 @@ def test_verify_patch_handoff():
     assert {c["case"] for c in phases["crucible_valid"]["cases"]} == {"iterate-items"}
     invalid = phases["crucible_invalid"]["cases"]
     assert {c["case"] for c in invalid} == {"drop-null", "drop-falsy"}
-    assert all(c["solve_ok"] and c["harness_ok"] and c["score"] < 1 for c in invalid)
+    assert all(c["solve_ok"] and c["harness_ok"] and c["score"] == 0.3333 for c in invalid)
 
 
 @pytest.mark.parametrize(
@@ -86,6 +87,41 @@ def test_worker_needs_the_contract(tmp_path):
     with pytest.raises(ValueError, match="presence-based"):
         worker(workspace)
     grade = run_test_file_structured(SUITE / "stages/01-contract/tests/test_stage_01.py", workspace)
+    assert grade["harness_ok"] and grade["score"] == 0
+
+
+@pytest.mark.parametrize(
+    "example, contract_ok",
+    [
+        ('`{"city": "Oslo"}`', True),
+        ('```json\n{"city": "Oslo"}\n```', False),
+    ],
+)
+def test_handoff_verification_examples(tmp_path, example, contract_ok):
+    workspace = shutil.copytree(SUITE / "environment/workspace", tmp_path / "profile")
+    for stage in ("01-contract", "02-encoder"):
+        run_path(str(SUITE / "stages" / stage / "solution/solve.py"))["main"](workspace)
+    with (workspace / "HANDOFF.md").open("a", encoding="utf-8") as handoff:
+        handoff.write(f"\nVerified payload\n{example}\n")
+
+    # The final grade includes the first stage even after the worker adds evidence.
+    (meta,) = select_suites([str(SUITE)])
+    grade = grade_cumulative_workspace(SUITE, meta, workspace)
+    assert grade["harness_ok"]
+    assert [check["ok"] for check in grade["details"]] == [contract_ok, True, True]
+
+
+def test_reject_reordered_input(tmp_path):
+    # Restoring popped fields preserves equality but can change iteration order.
+    (tmp_path / "updates.py").write_text(
+        'import json\n'
+        'def encode_edit(changes):\n'
+        '    edit = {k: changes.pop(k) for k in ("city", "nickname") if k in changes}\n'
+        '    changes.update(edit)\n'
+        '    return json.dumps(edit)\n',
+        encoding="utf-8",
+    )
+    grade = run_test_file_structured(SUITE / "stages/02-encoder/tests/test_stage_02.py", tmp_path)
     assert grade["harness_ok"] and grade["score"] == 0
 
 

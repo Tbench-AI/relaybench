@@ -54,5 +54,5 @@ if __name__ == "__main__":
         payload = encode_edit(changes)
         check.assertIsInstance(payload, str, original)
         check.assertEqual(json.loads(payload), expected, original)
-        check.assertEqual(changes, original)
+        check.assertEqual(list(changes.items()), list(original.items()), original)
     print("Checked all edits")
