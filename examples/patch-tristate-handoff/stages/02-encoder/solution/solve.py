@@ -1,4 +1,5 @@
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -21,10 +22,15 @@ def encode_edit(changes):
 """,
         encoding="utf-8",
     )
+    probe = "from profile_store import save; print(save({'nickname':'Pip'}, {'city':'Oslo'})['nickname'])"
+    saved = subprocess.check_output([sys.executable, "-B", "-c", probe], cwd=workspace, text=True)
+    if saved.strip() != "Pip":
+        raise ValueError("The city-only edit erased the nickname")
     with handoff.open("a", encoding="utf-8") as out:
         out.write(
             "\n## Resolution\nThe encoder now selects editable keys by membership. "
-            "Recheck the complete saved profile after each edit.\n"
+            "The city-only check now prints Pip (exit code 0). "
+            "Check null and empty strings separately.\n"
         )
 
 

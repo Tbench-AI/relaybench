@@ -11,7 +11,13 @@ class ContractTest(unittest.TestCase):
         self.assertEqual(lines.count("```json"), 1)
         start = lines.index("```json") + 1
         self.assertIn("```", lines[start:])
-        plan = json.loads("\n".join(lines[start:lines.index("```", start)]))
+
+        def unique_keys(pairs):
+            self.assertEqual(len(pairs), len(dict(pairs)), "Duplicate decision key")
+            return dict(pairs)
+
+        block = "\n".join(lines[start:lines.index("```", start)])
+        plan = json.loads(block, object_pairs_hook=unique_keys)
         expected_plan = {"editable": ["city", "nickname"], "send": ["null", "empty", "text"]}
         self.assertIsInstance(plan, dict)
         self.assertEqual(plan.keys(), expected_plan.keys())

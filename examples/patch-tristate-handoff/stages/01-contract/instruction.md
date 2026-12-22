@@ -19,8 +19,9 @@ The client receives only the submitted edit. Values are strings or null.
 
 Write only `HANDOFF.md`. Explain the cause, the invariants, how to
 reproduce the failure and the remaining work. Include exactly one
-JSON block fenced with three backticks and the lowercase label `json`.
-The decision table must have exactly these two keys.
+JSON block. Open it with three backticks immediately followed by `json`
+on its own line. Close it with three backticks on their own line.
+The decision table must have exactly these two keys, each used once.
 
 - `editable` is an array of permitted field names.
 - `send` is the array of input states that must appear on the wire.

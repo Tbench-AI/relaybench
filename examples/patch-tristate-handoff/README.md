@@ -24,8 +24,9 @@ python -m pytest tests/test_patch_tristate_handoff.py
 | Select present editable keys | 6/6 | — |
 | Iterate over submitted items and filter by field | 6/6 | — |
 
-The six edits are diagnostics within one full-chain test. RelayBench
-scores three tests, one each for the decision table, the wire payload
+The six edits are diagnostics within one full-chain test. That test also
+checks the protected server and the read-only ID from the handoff example.
+RelayBench scores three tests, one each for the decision table, the wire payload
 and the complete saved profiles. The untouched workspace scores 0/3.
 Each invalid control passes only the handoff test. Both valid solutions
 pass all three. Skipping the encoder leaves only the handoff test passing.

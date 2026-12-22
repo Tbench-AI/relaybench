@@ -87,3 +87,34 @@ def test_worker_needs_the_contract(tmp_path):
         worker(workspace)
     grade = run_test_file_structured(SUITE / "stages/01-contract/tests/test_stage_01.py", workspace)
     assert grade["harness_ok"] and grade["score"] == 0
+
+
+def test_reject_runtime_handoff_dependency(tmp_path):
+    workspace = shutil.copytree(SUITE / "environment/workspace", tmp_path / "profile")
+    run_path(str(SUITE / "stages/01-contract/solution/solve.py"))["main"](workspace)
+    (workspace / "updates.py").write_text(
+        'from pathlib import Path\n'
+        'import json\n'
+        'Path(__file__).with_name("HANDOFF.md").read_text(encoding="utf-8")\n'
+        'def encode_edit(d):\n'
+        '    return json.dumps({k: d[k] for k in ("city", "nickname") if k in d})\n',
+        encoding="utf-8",
+    )
+    grade = run_test_file_structured(SUITE / "stages/02-encoder/tests/test_stage_02.py", workspace)
+    assert grade["harness_ok"] and grade["score"] == 0
+    assert "HANDOFF.md" in grade["failure_messages"][0]
+    assert (workspace / "HANDOFF.md").is_file()
+
+
+def test_protected_store_across_checkouts(tmp_path):
+    workspace = shutil.copytree(SUITE / "environment/workspace", tmp_path / "profile")
+    for stage in ("01-contract", "02-encoder"):
+        run_path(str(SUITE / "stages" / stage / "solution/solve.py"))["main"](workspace)
+    test = SUITE / "tests/test_full_chain.py"
+    store = workspace / "profile_store.py"
+    source = store.read_text(encoding="utf-8")
+    store.write_text(source, encoding="utf-8", newline="\r\n")
+    assert run_test_file_structured(test, workspace)["ok"]
+    store.write_text(source + "\n# Changed during evaluation\n", encoding="utf-8")
+    grade = run_test_file_structured(test, workspace)
+    assert grade["harness_ok"] and grade["score"] == 0
