@@ -50,6 +50,10 @@ Point it at your own repo to catch phantom file references before handing off a 
 relaybench handoff lint HANDOFF.md --root . --min-score 80
 ```
 
+When `--root` is a Git checkout, line references such as `src/engine.py:12`
+and `src/engine.py:12-19` also produce a warning if they extend past the
+last line of a readable source file in that checkout.
+
 ---
 
 ## Packaged Public Reference Suites
