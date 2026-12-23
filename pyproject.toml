@@ -39,6 +39,7 @@ dependencies = []
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
+prove = ["z3-solver>=4.13"]
 
 [project.urls]
 Homepage = "https://relay.tbench.in"

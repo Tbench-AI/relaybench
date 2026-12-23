@@ -10,6 +10,12 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
+from .contracts import (
+    CONTRACT_SCHEMA_VERSION,
+    check_contract_static,
+    parse_contract_file,
+    verify_contract_runtime,
+)
 from .eval import run_evaluation
 from .handoff import DEFAULT_HANDOFF_MAX_BYTES, HANDOFF_TEMPLATE, audit_handoff
 from .magrpo import export_magrpo_jsonl
@@ -293,6 +299,63 @@ def _cmd_submit_pack(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_contract(args: argparse.Namespace) -> int:
+    spec = parse_contract_file(Path(args.path))
+    if args.contract_cmd == "check":
+        res = check_contract_static(spec, engine=args.engine)
+        payload = {
+            "schema": CONTRACT_SCHEMA_VERSION,
+            "handoff": spec.name,
+            "from": spec.sender,
+            "to": spec.receiver,
+            "status": "PASS" if res["ok"] else "FAIL",
+            "passed": res["ok"],
+            "static": res,
+        }
+        if args.format == "json":
+            _emit_output(json.dumps(payload, indent=2) + "\n", args.out)
+        else:
+            tag = "PASS" if res["ok"] else "FAIL"
+            lines = [
+                f"RELAYBENCH   Contract `{spec.name}` ({spec.sender} -> {spec.receiver}): {tag} [engine={res['engine']}]",
+            ]
+            for f in res.get("failures") or []:
+                lines.append(f"  error[{f['code']}]: {f['message']}")
+                if "counterexample" in f:
+                    ce = ", ".join(f"{k}={v}" for k, v in f["counterexample"].items())
+                    lines.append(f"    counterexample: {ce}")
+            _emit_output("\n".join(lines) + "\n", args.out)
+        return 0 if res["ok"] else 1
+
+    # contract verify
+    res = verify_contract_runtime(
+        spec,
+        run_path=Path(args.run),
+        suite=args.suite,
+        trial=args.trial,
+        stage=args.stage,
+        pins_path=Path(args.pins) if args.pins else None,
+        engine=args.engine,
+    )
+    if args.format == "json":
+        _emit_output(json.dumps(res, indent=2) + "\n", args.out)
+    else:
+        lines = [
+            f"RELAYBENCH   Contract `{res['handoff']}` ({res['from']} -> {res['to']}): {res['status']} "
+            f"[{res['selection']['suite']} trial={res['selection']['trial']} stage={res['selection']['stage']}]",
+            f"             Static={res['static']['ok']} ({res['static']['engine']})  "
+            f"Ensures={res['runtime']['ensures']}  Requires={res['runtime']['requires']}",
+        ]
+        for f in res["static"].get("failures") or []:
+            lines.append(f"  static  error[{f['code']}]: {f['message']}")
+        for f in res["runtime"].get("producer_failures") or []:
+            lines.append(f"  sender  error[{f['code']}]: {f['message']}")
+        for f in res["runtime"].get("consumer_failures") or []:
+            lines.append(f"  recv    error[{f['code']}]: {f['message']}")
+        _emit_output("\n".join(lines) + "\n", args.out)
+    return 0 if res["passed"] else 1
+
+
 def _cmd_verify_submission(args: argparse.Namespace) -> int:
     res = verify_submission_file(Path(args.path))
     if args.format == "json":
@@ -427,6 +490,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_vs.add_argument("--format", choices=["terminal", "json", "markdown"], default="terminal")
     p_vs.add_argument("--out", help="Optional output file path.")
     p_vs.set_defaults(func=_cmd_verify_submission)
+
+    p_ct = sub.add_parser("contract", help="Statically check and runtime-verify executable multi-agent handoff contracts.")
+    ct_sub = p_ct.add_subparsers(dest="contract_cmd", required=True)
+
+    p_cc = ct_sub.add_parser("check", help="Statically verify sender guarantees imply recipient requirements.")
+    p_cc.add_argument("path", help="Path to .relay contract file.")
+    p_cc.add_argument("--engine", choices=["stdlib", "z3"], default="stdlib")
+    p_cc.add_argument("--format", choices=["terminal", "json"], default="terminal")
+    p_cc.add_argument("--out", help="Optional output file path.")
+    p_cc.set_defaults(func=_cmd_contract)
+
+    p_cv = ct_sub.add_parser("verify", help="Verify a handoff contract against RelayBench run JSON and optional Redbox pins JSON.")
+    p_cv.add_argument("path", help="Path to .relay contract file.")
+    p_cv.add_argument("--run", required=True, help="Path to RelayBench eval JSON output.")
+    p_cv.add_argument("--suite", required=True, help="Suite slug inside run JSON.")
+    p_cv.add_argument("--trial", type=int, default=0, help="Trial index (default: 0).")
+    p_cv.add_argument("--stage", required=True, help="Stage ID inside the selected trial.")
+    p_cv.add_argument("--pins", help="Optional path to `redbox verify-pins --format json` output.")
+    p_cv.add_argument("--engine", choices=["stdlib", "z3"], default="stdlib")
+    p_cv.add_argument("--format", choices=["terminal", "json"], default="terminal")
+    p_cv.add_argument("--out", help="Optional output file path.")
+    p_cv.set_defaults(func=_cmd_contract)
 
     return parser
 

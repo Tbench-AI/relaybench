@@ -95,6 +95,8 @@ relaybench verify --suite ledger-settlement-relay --sandbox docker
 | `relaybench report candidate.json --base base.json --format html --out diff.html` | Render a self-contained HTML, Markdown, or JSON before/after comparison report |
 | `relaybench submit-pack --org <org> --target <name> --input run.json --out submission.json` | Pack an evaluation artifact into a leak-checked, SHA-256 content-hashed submission bundle (`relaybench.submission.v1`) |
 | `relaybench verify-submission <submission.json>` | Verify schema, leak hygiene, metric recomputation, provenance rules, and the SHA-256 integrity digest |
+| `relaybench contract check <file.relay> [--engine stdlib\|z3]` | Statically prove sender `ensures` guarantees imply recipient `requires` constraints with concrete counterexamples |
+| `relaybench contract verify <file.relay> --run run.json --suite <slug> --stage <id> [--pins pins.json]` | Enforce executable handoff contracts against RelayBench grader evidence and optional Redbox `verify-pins` JSON |
 
 ---
 

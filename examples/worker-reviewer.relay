@@ -1,0 +1,17 @@
+# Example RelayBench executable handoff contract.
+# Static check:  relaybench contract check examples/worker-reviewer.relay
+# Runtime check: relaybench contract verify examples/worker-reviewer.relay --run run.json --suite ledger-settlement-relay --trial 0 --stage 02-fx-settlement --pins pins.json
+
+handoff SettlementReview
+from Worker
+ensures
+    tests_passed
+    and protected_files_intact
+    and pins_verified
+    and total_tests >= 2
+to Reviewer
+requires
+    tests_passed
+    and protected_files_intact
+    and pins_verified
+    and total_tests >= 1
