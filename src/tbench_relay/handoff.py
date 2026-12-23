@@ -52,7 +52,9 @@ HANDOFF_TEMPLATE = """# Shift Handoff (`HANDOFF.md`)
 - Explicit non-goals or modules that must remain untouched.
 """
 
-_FILE_REF_RE = re.compile(r"`([A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8})`")
+_FILE_PATH_PATTERN = r"[A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8}"
+_FILE_REF_RE = re.compile(rf"`({_FILE_PATH_PATTERN})`")
+_FILE_LINE_REF_RE = re.compile(rf"`({_FILE_PATH_PATTERN}):([1-9][0-9]*)(?:-([1-9][0-9]*))?`")
 _BASE64_BLOB_RE = re.compile(r"[A-Za-z0-9+/=]{256,}")
 _HEX_BLOB_RE = re.compile(r"\b[0-9a-fA-F]{256,}\b")
 _TRANSCRIPT_SMUGGLE_RE = re.compile(
@@ -202,6 +204,70 @@ def _normalize_ref(ref: str) -> str:
     return norm
 
 
+def _is_git_checkout(root: Path) -> bool:
+    git_dir = root / ".git"
+    if git_dir.is_symlink():
+        return False
+    try:
+        if git_dir.is_file():
+            # Linked worktrees and --separate-git-dir use a small pointer file.
+            with git_dir.open("rb") as marker:
+                data = marker.read(4096)
+            if not data.startswith(b"gitdir: ") or len(data) == 4096:
+                return False
+            location = data[len(b"gitdir: "):].rstrip(b"\r\n")
+            if not location or any(char in location for char in (b"\r", b"\n", b"\0")):
+                return False
+            target = Path(os.fsdecode(location))
+            if target.anchor == "//" or (target.drive and (len(target.drive) != 2 or not target.is_absolute())):
+                return False
+            git_dir = root / target
+        return (git_dir / "HEAD").is_file() and (
+            ((git_dir / "objects").is_dir() and (git_dir / "refs").is_dir())
+            or (git_dir / "commondir").is_file()
+        )
+    except (OSError, ValueError):
+        return False
+
+
+def _read_line_count(root: Path, ref: str) -> int | None:
+    path = root / ref
+    protected_dirs = {"credential", "credentials", "secret", "secrets", "restricted", "full_restricted"}
+    if any(part.startswith(".") or part.casefold() in protected_dirs for part in Path(ref).parts):
+        return None
+    if path.suffix.casefold() in {".pem", ".key", ".pfx", ".p12"}:
+        return None
+    try:
+        # Do not open files reached through links or outside the chosen root.
+        if not path.is_relative_to(root) or path.resolve(strict=True) != path or not path.is_file():
+            return None
+        count = 0
+        last_char = ""
+        with path.open(encoding="utf-8") as source:
+            while chunk := source.read(65536):
+                if "\0" in chunk:
+                    return None
+                count += chunk.count("\n")
+                last_char = chunk[-1]
+        return count + int(last_char not in {"", "\n"})
+    except (OSError, RuntimeError, UnicodeError):
+        return None
+
+
+def _line_references(text: str) -> set[tuple[str, int, int]]:
+    refs: set[tuple[str, int, int]] = set()
+    for match in _FILE_LINE_REF_RE.finditer(text):
+        ref, first, last = match.groups()
+        try:
+            start = int(first)
+            end = int(last) if last is not None else start
+        except ValueError:
+            continue
+        if start <= end:
+            refs.add((_normalize_ref(ref), start, end))
+    return refs
+
+
 def audit_handoff(
     text: str | None,
     *,
@@ -212,7 +278,7 @@ def audit_handoff(
     failed_milestones: Sequence[str] = (),
     baseline_draft: str | None = None,
 ) -> dict[str, Any]:
-    """Lint and statically score a HANDOFF.md document (0-100 document quality)."""
+    """Lint and score a HANDOFF.md document, including `file:line[-end]` in Git roots."""
     findings: list[HandoffFinding] = []
     checks: list[dict[str, Any]] = []
 
@@ -281,9 +347,14 @@ def audit_handoff(
         )
 
     # Referenced file grounding against --root or workspace_files
-    raw_refs = sorted({_normalize_ref(m.group(1)) for m in _FILE_REF_RE.finditer(text)})
+    line_root = None
+    if root is not None and workspace_files is None and _is_git_checkout(root):
+        line_root = root.resolve()
+    line_refs = _line_references(text) if line_root is not None else set()
+    raw_refs = {_normalize_ref(m.group(1)) for m in _FILE_REF_RE.finditer(text)}
+    raw_refs.update(ref for ref, _, _ in line_refs)
     # Ignore obvious non-path tokens like version numbers `0.1` or `1.0`
-    refs = [r for r in raw_refs if not re.fullmatch(r"\d+(?:\.\d+)+", r)]
+    refs = sorted(r for r in raw_refs if not re.fullmatch(r"\d+(?:\.\d+)+", r))
     ws_set: set[str] | None = None
     if workspace_files is not None:
         ws_set = {_normalize_ref(p) for p in workspace_files}
@@ -320,6 +391,26 @@ def audit_handoff(
         findings.append(
             HandoffFinding("RH004", "WARN", "No concrete file paths referenced in backticks (e.g. `src/engine.py`).")
         )
+
+    if line_root is not None:
+        existing_refs = set(verified_files)
+        line_counts: dict[str, int | None] = {}
+        for ref, start, end in sorted(line_refs):
+            if ref not in existing_refs:
+                continue
+            if ref not in line_counts:
+                line_counts[ref] = _read_line_count(line_root, ref)
+            line_count = line_counts[ref]
+            if line_count is not None and end > line_count:
+                anchor = f"{ref}:{start}-{end}" if start != end else f"{ref}:{start}"
+                findings.append(
+                    HandoffFinding(
+                        "RH012",
+                        "WARN",
+                        f"Line reference `{anchor}` exceeds the file's {line_count} line(s).",
+                        {"path": ref, "start_line": start, "end_line": end, "line_count": line_count},
+                    )
+                )
 
     has_verify_evidence = bool(_VERIFY_CMD_RE.search(text))
     if has_verify_evidence:
