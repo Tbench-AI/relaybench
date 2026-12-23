@@ -1,1 +1,3 @@
-Implement `DynamicLossScaler` in `amp_loss_scaler.py` handling `Inf`/`NaN` scaled gradients by halving `scale`, leaving LoRA parameters and `step_count` untouched on overflow steps, and doubling `scale` after `growth_interval` consecutive clean updates.
+Implement `DynamicLossScaler(init_scale=1024.0, growth_interval=2)` in `amp_loss_scaler.py` with `unscale_and_step(layer, scaled_grad_a, scaled_grad_b, lr=0.05) -> {"stepped": bool, "scale": float, "step_count": int}`:
+- On `Inf`/`NaN` in `scaled_grad_a` or `scaled_grad_b`, halve `scale` with a lower floor of `1.0` (`max(1.0, scale * 0.5)`), reset `clean_streak = 0`, increment `overflow_skips`, and leave LoRA parameters and `step_count` untouched (`stepped=False`).
+- On finite scaled gradients, unscale by `1.0 / scale`, update `layer.a` and `layer.b`, increment `step_count` and `clean_streak`, and double `scale` after `growth_interval` consecutive clean updates (`stepped=True`).

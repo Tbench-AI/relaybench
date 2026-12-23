@@ -1,7 +1,9 @@
 """Single-source-of-truth RelayBench reliability, partial-credit, and multi-trial aggregation metrics.
 
 Resolves the historical discrepancy between continuous score averaging and binary
-all-trials-pass reliability by reporting both explicitly alongside exact Wilson CIs.
+all-trials-pass reliability by reporting both explicitly alongside exact Wilson CIs
+and unified `is_clean_pass()` / `is_trial_valid()` predicates shared across metrics,
+eval, MAGRPO, and submissions.
 """
 
 from __future__ import annotations
@@ -9,6 +11,85 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from typing import Any
+
+_NON_CANDIDATE_FAILURE_STATUSES: frozenset[str] = frozenset(
+    {
+        "INFRASTRUCTURE_ERROR",
+        "VERIFIER_ERROR",
+        "TIMEOUT",
+        "INVALID_RESULT",
+    }
+)
+
+
+def _is_finite_number(val: Any) -> bool:
+    return not isinstance(val, bool) and isinstance(val, (int, float)) and math.isfinite(float(val))
+
+
+def is_trial_valid(trial: Mapping[str, Any]) -> bool:
+    """Return True iff the trial and every leg executed without infra, verifier, tamper, or NaN/range errors."""
+    if trial.get("grader_ok") is False:
+        return False
+    if trial.get("protected_files_intact") is False:
+        return False
+    if trial.get("error"):
+        return False
+    status = str(trial.get("status") or "").strip().upper()
+    if status in _NON_CANDIDATE_FAILURE_STATUSES:
+        return False
+    raw_score = trial.get("final_score", 0.0)
+    if not _is_finite_number(raw_score) or not (0.0 <= float(raw_score) <= 1.0):
+        return False
+    raw_cost = trial.get("cost_usd", 0.0)
+    if raw_cost is not None and (not _is_finite_number(raw_cost) or float(raw_cost) < 0.0):
+        return False
+
+    for leg in trial.get("legs") or []:
+        if not isinstance(leg, Mapping):
+            return False
+        if leg.get("grader_ok") is False:
+            return False
+        if leg.get("protected_files_intact") is False:
+            return False
+        if leg.get("stage_ok") is False:
+            return False
+        if leg.get("error"):
+            return False
+        lstatus = str(leg.get("status") or "").strip().upper()
+        if lstatus in _NON_CANDIDATE_FAILURE_STATUSES:
+            return False
+        lscore = leg.get("score", 0.0)
+        if not _is_finite_number(lscore) or not (0.0 <= float(lscore) <= 1.0):
+            return False
+        if "handoff_doc_score" in leg and leg["handoff_doc_score"] is not None:
+            hscore = leg["handoff_doc_score"]
+            if not _is_finite_number(hscore) or not (0.0 <= float(hscore) <= 100.0):
+                return False
+    return True
+
+
+def is_clean_pass(trial: Mapping[str, Any], *, pass_threshold: float = 1.0 - 1e-9) -> bool:
+    """Single canonical predicate for whether a trial cleanly passed evaluation."""
+    if not is_trial_valid(trial):
+        return False
+    score = float(trial.get("final_score", 0.0))
+    if score < pass_threshold:
+        return False
+    if trial.get("passed") is False:
+        return False
+    status = str(trial.get("status") or "").strip().upper()
+    if status and status != "PASS":
+        return False
+    legs = list(trial.get("legs") or [])
+    if legs:
+        final_leg = legs[-1]
+        if isinstance(final_leg, Mapping):
+            f_status = str(final_leg.get("status") or "").strip().upper()
+            if f_status and f_status != "PASS":
+                return False
+            if float(final_leg.get("score", 0.0)) < pass_threshold:
+                return False
+    return True
 
 
 def wilson_95(successes: int, trials: int) -> dict[str, Any]:
@@ -39,19 +120,14 @@ def compute_relay_metrics(
     pass_threshold: float = 1.0 - 1e-9,
     trial_passed_flags: Sequence[bool] | None = None,
 ) -> dict[str, Any]:
-    """Compute unified single-contract Relay^k and partial-credit metrics for one task's trials.
-
-    All scores are expected in ``[0.0, 1.0]``.
-    - ``mean_partial_credit``: arithmetic mean of continuous trial scores in ``[0, 1]``.
-    - ``pass_at_1_rate``: fraction of trials meeting ``score >= pass_threshold`` (and explicit ``passed`` flag if given).
-    - ``combinatorial_pass_pow_k``: unbiased tau-bench estimator ``C(c, k) / C(n, k)``
-      (exact probability that ``k`` sampled trials without replacement all pass).
-    - ``empirical_p_pow_k``: plug-in ``(c / n) ** k`` estimator.
-    - ``all_trials_passed``: True iff every executed trial met ``pass_threshold`` and passed cleanly.
-    """
+    """Compute unified single-contract Relay^k and partial-credit metrics for one task's trials."""
     if not trial_scores:
         raise ValueError("Require at least one trial score.")
-    clamped = [max(0.0, min(1.0, float(s))) for s in trial_scores]
+    clamped: list[float] = []
+    for s in trial_scores:
+        if not _is_finite_number(s):
+            raise ValueError(f"Trial score must be a finite number, got {s!r}.")
+        clamped.append(max(0.0, min(1.0, float(s))))
     n = len(clamped)
     if trial_passed_flags is not None and len(trial_passed_flags) != n:
         raise ValueError("trial_passed_flags must have the same length as trial_scores.")
@@ -90,21 +166,32 @@ def aggregate_task_trials(trials: Sequence[Mapping[str, Any]], *, k: int | None 
     if not trials:
         raise ValueError("Cannot aggregate empty trial list.")
 
-    scores = [float(t.get("final_score", 0.0)) for t in trials]
-    passed_flags = [
-        bool(t.get("passed", True)) and bool(t.get("grader_ok", True)) and not t.get("error")
-        for t in trials
+    scores = [float(t.get("final_score", 0.0)) if is_trial_valid(t) else 0.0 for t in trials]
+    passed_flags = [is_clean_pass(t) for t in trials]
+    costs = [float(t.get("cost_usd") or 0.0) if _is_finite_number(t.get("cost_usd", 0.0)) else 0.0 for t in trials]
+    durations = [
+        float(t.get("duration_sec") or 0.0) if _is_finite_number(t.get("duration_sec", 0.0)) else 0.0 for t in trials
     ]
-    costs = [float(t.get("cost_usd", 0.0)) for t in trials]
-    durations = [float(t.get("duration_sec", 0.0)) for t in trials]
     rel = compute_relay_metrics(scores, k=k, trial_passed_flags=passed_flags)
 
-    # Aggregate per-leg scores explicitly across all trials
     per_leg_scores: dict[str, list[float]] = {}
     for t in trials:
         for leg in t.get("legs") or []:
+            if not isinstance(leg, Mapping):
+                continue
             lid = str(leg.get("stage_id", "unknown"))
-            per_leg_scores.setdefault(lid, []).append(float(leg.get("score", 0.0)))
+            raw_lscore = leg.get("score", 0.0)
+            leg_score = (
+                float(raw_lscore)
+                if (
+                    leg.get("grader_ok", True)
+                    and leg.get("protected_files_intact", True)
+                    and _is_finite_number(raw_lscore)
+                    and 0.0 <= float(raw_lscore) <= 1.0
+                )
+                else 0.0
+            )
+            per_leg_scores.setdefault(lid, []).append(leg_score)
 
     leg_summary = [
         {
@@ -119,6 +206,7 @@ def aggregate_task_trials(trials: Sequence[Mapping[str, Any]], *, k: int | None 
 
     return {
         **rel,
+        "valid_trials": sum(1 for t in trials if is_trial_valid(t)),
         "total_cost_usd": round(sum(costs), 6),
         "mean_cost_usd": round(sum(costs) / len(costs), 6),
         "total_duration_sec": round(sum(durations), 3),

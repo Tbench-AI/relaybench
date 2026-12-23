@@ -14,7 +14,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from itertools import product
 from typing import Any
 
-from .models import MODEL_REGISTRY, ModelSpec, classify_chain, resolve_model
+from .models import ModelSpec, active_models, classify_chain, resolve_model
 
 _STAGE_TOKEN_ESTIMATE: dict[str, tuple[int, int]] = {
     "build": (28_000, 6_000),
@@ -68,9 +68,15 @@ def plan_budgeted_route(
 
     if candidate_models:
         raw_pool = [resolve_model(m, allow_unregistered_provider_slug=True) for m in candidate_models]
+        unknown_pricing = [m.model_id for m in raw_pool if not m.pricing_known]
+        if unknown_pricing:
+            raise ValueError(
+                f"Refusing to compute budget route with unknown pricing for unregistered model(s): "
+                f"{', '.join(unknown_pricing)}. Use canonical models with known pricing from `relaybench models`."
+            )
         pool = [m for m in raw_pool if (not open_weights_only or m.weight_class == "open_weights")]
     else:
-        pool = [m for m in MODEL_REGISTRY if (not open_weights_only or m.weight_class == "open_weights")]
+        pool = active_models(open_weights_only=open_weights_only)
     if not pool:
         raise ValueError("Candidate model pool is empty after applying filters.")
 

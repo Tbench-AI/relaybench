@@ -71,14 +71,15 @@ def route_tokens(
     assignments: list[dict[str, Any]] = []
     for t_idx in range(num_tokens):
         sel = selected_per_token[t_idx]
-        w_sum = sum(item["raw_prob"] for item in sel)
+        sel_logits = [logits[t_idx][item["expert_id"]] for item in sel]
+        weights = _softmax(sel_logits)
         normalized = [
             {
                 "expert_id": item["expert_id"],
-                "weight": (item["raw_prob"] / w_sum) if w_sum > 0 else 0.0,
+                "weight": w,
                 "slot": item["slot"],
             }
-            for item in sel
+            for item, w in zip(sel, weights)
         ]
         assignments.append(
             {

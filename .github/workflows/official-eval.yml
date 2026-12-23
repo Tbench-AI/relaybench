@@ -1,0 +1,153 @@
+name: Official OpenRouter Evaluation
+
+on:
+  workflow_dispatch:
+    inputs:
+      suites:
+        description: "Comma-separated canonical suite slugs or 'all' (default: all 3 public reference suites)"
+        required: false
+        default: "all"
+        type: string
+      chain:
+        description: "Comma-separated canonical OpenRouter model IDs per stage (leave blank to use suite defaults)"
+        required: false
+        default: ""
+        type: string
+      trials:
+        description: "Number of independent trials per suite (use >= 3 for full leaderboard coverage)"
+        required: false
+        default: 3
+        type: number
+      max_budget_usd:
+        description: "Hard cumulative USD spending cap for this run"
+        required: false
+        default: "5.00"
+        type: string
+      org:
+        description: "Organization name for the sealed submission bundle"
+        required: false
+        default: "Tbench Maintainers"
+        type: string
+      target:
+        description: "Model chain or harness display label"
+        required: false
+        default: "Official OpenRouter Chain"
+        type: string
+      weight_class:
+        description: "Weight classification for submission bundle"
+        required: false
+        default: "hybrid"
+        type: choice
+        options:
+          - hybrid
+          - open_weights
+          - closed_api
+
+permissions:
+  contents: read
+
+jobs:
+  official-openrouter-eval:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    environment: verifier-secrets
+    steps:
+      - name: Enforce exact case-sensitive refs/heads/main branch execution only
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+            echo "::error::Official OpenRouter evaluations may only run from exact refs/heads/main (got ${GITHUB_REF})."
+            exit 1
+          fi
+
+      - name: Verify OPENROUTER_API_KEY secret is configured
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        run: |
+          if [ -z "${OPENROUTER_API_KEY:-}" ]; then
+            echo "::error::OPENROUTER_API_KEY is not configured in GitHub Environment 'verifier-secrets'. Configure a credit-capped OpenRouter key before dispatching official-eval."
+            exit 1
+          fi
+
+      - name: Checkout exact pinned dispatch SHA (no moving branch race, no persisted credentials)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install trusted package and build isolated --network none Docker grader
+        run: |
+          set -euo pipefail
+          python -m pip install --no-deps .
+          docker build -f docker/grader.Dockerfile -t tbench-relay-grader:0.2 .
+
+      - name: Run live OpenRouter evaluation with catalog preflight, budget cap, and Docker grading
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          INPUT_SUITES: ${{ inputs.suites }}
+          INPUT_CHAIN: ${{ inputs.chain }}
+          INPUT_TRIALS: ${{ inputs.trials }}
+          INPUT_MAX_BUDGET: ${{ inputs.max_budget_usd }}
+          INPUT_ORG: ${{ inputs.org }}
+          INPUT_TARGET: ${{ inputs.target }}
+          INPUT_WEIGHT_CLASS: ${{ inputs.weight_class }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/official-eval-work /tmp/official-eval-clean
+
+          CMD=(
+            relaybench eval
+            --driver openrouter
+            --sandbox docker
+            --trials "$INPUT_TRIALS"
+            --max-budget-usd "$INPUT_MAX_BUDGET"
+            --out /tmp/official-eval-work/eval_report.json
+          )
+          if [ -n "$INPUT_SUITES" ] && [ "$INPUT_SUITES" != "all" ]; then
+            IFS=',' read -r -a SUITE_ARR <<< "$INPUT_SUITES"
+            for s in "${SUITE_ARR[@]}"; do
+              s_trim="$(printf '%s' "$s" | tr -d '[:space:]')"
+              if [ -n "$s_trim" ]; then
+                CMD+=(--suite "$s_trim")
+              fi
+            done
+          fi
+          if [ -n "$INPUT_CHAIN" ]; then
+            CMD+=(--chain "$INPUT_CHAIN")
+          fi
+
+          "${CMD[@]}"
+
+          # Verify leak hygiene on raw eval artifact BEFORE staging for upload
+          python -c "
+          import json
+          from tbench_relay.submissions import _assert_clean_public_payload
+          _assert_clean_public_payload(json.load(open('/tmp/official-eval-work/eval_report.json', encoding='utf-8')))
+          "
+
+          relaybench submit-pack \
+            --org "$INPUT_ORG" \
+            --target "$INPUT_TARGET" \
+            --input /tmp/official-eval-work/eval_report.json \
+            --weight-class "$INPUT_WEIGHT_CLASS" \
+            --notes "Maintainer CI official-eval run_id=${GITHUB_RUN_ID} sha=${GITHUB_SHA}" \
+            --out /tmp/official-eval-clean/submission.json
+
+          relaybench verify-submission /tmp/official-eval-clean/submission.json --format markdown \
+            --out /tmp/official-eval-clean/verification.md
+
+          cp /tmp/official-eval-work/eval_report.json /tmp/official-eval-clean/eval_report.json
+          cat /tmp/official-eval-clean/verification.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload leak-verified evaluation and submission artifacts
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: official-openrouter-eval-${{ github.run_id }}
+          path: /tmp/official-eval-clean/
+          if-no-files-found: ignore

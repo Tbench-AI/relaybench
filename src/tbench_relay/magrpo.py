@@ -1,8 +1,7 @@
 """True newline-delimited JSONL MAGRPO trajectory & group-relative advantage exporter.
 
-Fixes the historical monorepo defect where `.jsonl` exports wrote a single pretty-printed
-JSON object with alternating synthetic oracle/partial policies. Exports one JSON record per
-line computed directly from executed evaluation trials.
+Exports one strict JSON record (`allow_nan=False`) per line computed directly from
+executed evaluation trials using the unified `is_clean_pass` / `is_trial_valid` contract.
 """
 
 from __future__ import annotations
@@ -13,13 +12,37 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from .metrics import is_clean_pass, is_trial_valid
+
+
+def _sanitize_json_value(obj: Any) -> Any:
+    """Replace any non-finite floats in raw leg snapshots with None so JSONL stays strictly valid."""
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, Mapping):
+        return {str(k): _sanitize_json_value(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_sanitize_json_value(v) for v in obj]
+    return obj
+
 
 def _compute_reward_vector(trial: Mapping[str, Any], *, max_cost_usd: float = 1.0) -> dict[str, float]:
+    if not is_trial_valid(trial):
+        return {
+            "stage_pass": 0.0,
+            "final_chain_pass": 0.0,
+            "handoff_doc_quality": 0.0,
+            "no_regression": 0.0,
+            "budget_efficiency": 0.0,
+            "identity_verified": 0.0,
+            "all_pass_binary": 0.0,
+        }
+
     legs = list(trial.get("legs") or [])
-    final_score = float(trial.get("final_score", 0.0))
-    mean_leg = (sum(float(lg.get("score", 0.0)) for lg in legs) / len(legs)) if legs else final_score
+    final_score = max(0.0, min(1.0, float(trial.get("final_score", 0.0))))
+    mean_leg = (sum(max(0.0, min(1.0, float(lg.get("score", 0.0)))) for lg in legs) / len(legs)) if legs else final_score
     mean_handoff = (
-        sum(float(lg.get("handoff_doc_score", 0.0)) / 100.0 for lg in legs) / len(legs)
+        sum(max(0.0, min(100.0, float(lg.get("handoff_doc_score") or 0.0))) / 100.0 for lg in legs) / len(legs)
         if legs
         else 0.0
     )
@@ -27,9 +50,13 @@ def _compute_reward_vector(trial: Mapping[str, Any], *, max_cost_usd: float = 1.
     for prev, curr in zip(legs, legs[1:]):
         if float(curr.get("score", 0.0)) + 1e-6 < float(prev.get("score", 0.0)) * 0.5:
             no_regression = 0.0
-    cost = float(trial.get("cost_usd", 0.0))
+    cost = max(0.0, float(trial.get("cost_usd") or 0.0))
     budget_eff = max(0.0, min(1.0, 1.0 - (cost / max(max_cost_usd, 1e-6))))
-    identities_ok = 1.0 if all(bool((lg.get("identity") or {}).get("identity_verified", False)) for lg in legs) else 0.0
+    identities_ok = (
+        1.0
+        if (legs and all(bool((lg.get("identity") or {}).get("identity_verified", False)) for lg in legs))
+        else 0.0
+    )
 
     return {
         "stage_pass": round(mean_leg, 4),
@@ -38,7 +65,7 @@ def _compute_reward_vector(trial: Mapping[str, Any], *, max_cost_usd: float = 1.
         "no_regression": no_regression,
         "budget_efficiency": round(budget_eff, 4),
         "identity_verified": identities_ok,
-        "all_pass_binary": 1.0 if final_score >= 1.0 - 1e-9 else 0.0,
+        "all_pass_binary": 1.0 if is_clean_pass(trial) else 0.0,
     }
 
 
@@ -60,6 +87,14 @@ def export_magrpo_jsonl(
     max_cost_usd: float = 1.0,
 ) -> dict[str, Any]:
     """Export one newline-delimited JSON rollout record per trial with group-relative advantage."""
+    if (
+        isinstance(max_cost_usd, bool)
+        or not isinstance(max_cost_usd, (int, float))
+        or not math.isfinite(max_cost_usd)
+        or max_cost_usd <= 0
+    ):
+        raise ValueError(f"max_cost_usd must be a finite positive number, got {max_cost_usd!r}.")
+
     records: list[dict[str, Any]] = []
     run_id = str(eval_report.get("run_id") or "unknown")
     execution = eval_report.get("execution") or {}
@@ -86,6 +121,8 @@ def export_magrpo_jsonl(
                     "task_slug": slug,
                     "trial_index": int(trial.get("trial_index", idx)),
                     "group_size": len(trials),
+                    "trial_valid": is_trial_valid(trial),
+                    "clean_pass": is_clean_pass(trial),
                     "driver": execution.get("driver_actual", "unknown"),
                     "provenance": execution.get("provenance", "unverified_local"),
                     "reward_scalar": rscalar,
@@ -93,7 +130,7 @@ def export_magrpo_jsonl(
                     "group_std_reward": round(std_r, 6),
                     "group_relative_advantage": advantage,
                     "reward_vector": rvec,
-                    "legs": trial.get("legs") or [],
+                    "legs": _sanitize_json_value(trial.get("legs") or []),
                 }
             )
 
@@ -103,7 +140,7 @@ def export_magrpo_jsonl(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with out_path.open("w", encoding="utf-8", newline="\n") as fh:
         for rec in records:
-            fh.write(json.dumps(rec, separators=(",", ":"), ensure_ascii=False) + "\n")
+            fh.write(json.dumps(rec, separators=(",", ":"), ensure_ascii=False, allow_nan=False) + "\n")
 
     return {
         "out_path": str(out_path),

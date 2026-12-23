@@ -6,101 +6,230 @@ on:
   workflow_dispatch:
     inputs:
       pr_number:
-        description: "Pull request number to verify with trusted base harness"
-        required: true
-        type: number
+        description: "Optional PR number to verify against trusted main harness (leave blank to verify main)"
+        required: false
+        type: string
 
 permissions:
   contents: read
-  pull-requests: write
 
 jobs:
-  authorize-and-verify:
+  authorize:
     if: >
       github.event_name == 'workflow_dispatch' ||
-      (github.event.issue.pull_request &&
+      (github.event.issue.pull_request != null &&
        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) &&
        startsWith(github.event.comment.body, '/run-verifier'))
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    environment: verifier-secrets
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      authorized: ${{ steps.gate.outputs.authorized }}
+      mode: ${{ steps.gate.outputs.mode }}
+      pr_number: ${{ steps.gate.outputs.pr_number }}
+      base_sha: ${{ steps.gate.outputs.base_sha }}
+      head_sha: ${{ steps.gate.outputs.head_sha }}
     steps:
-      - name: Resolve PR number
-        id: pr
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          ISSUE_NUM: ${{ github.event.issue.number }}
-          INPUT_NUM: ${{ inputs.pr_number }}
-        run: |
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            echo "number=$INPUT_NUM" >> "$GITHUB_OUTPUT"
-          else
-            echo "number=$ISSUE_NUM" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Checkout trusted base verifier (never fork workflows)
-        uses: actions/checkout@v4
-        with:
-          ref: main
-
-      - name: Inspect PR changed paths and fetch suite and submission files only
+      - name: Authorize actor and resolve immutable commit SHA
+        id: gate
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          EVENT_NAME: ${{ github.event_name }}
+          ACTOR: ${{ github.actor }}
+          REPO: ${{ github.repository }}
+          ISSUE_NUM: ${{ github.event.issue.number }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          INPUT_PR: ${{ inputs.pr_number }}
         run: |
-          gh pr diff "$PR_NUMBER" --name-only > /tmp/changed_files.txt
-          cat /tmp/changed_files.txt
-          if grep -E '^\.github/' /tmp/changed_files.txt; then
-            echo "Refusing privileged run on PR that modifies .github/ workflows."
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "issue_comment" ]; then
+            if ! printf '%s\n' "$COMMENT_BODY" | grep -Eq '^/run-verifier([[:space:]]|$)'; then
+              echo "Comment does not start with exact /run-verifier command."
+              echo "authorized=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            PERM=$(gh api "repos/${REPO}/collaborators/${ACTOR}/permission" --jq '.permission')
+            case "$PERM" in
+              admin|maintain|write) ;;
+              *)
+                echo "Actor ${ACTOR} lacks write/maintain/admin permission (got: ${PERM})."
+                echo "authorized=false" >> "$GITHUB_OUTPUT"
+                exit 1
+                ;;
+            esac
+            PR_NUM="$ISSUE_NUM"
+          else
+            PR_NUM="$(printf '%s' "$INPUT_PR" | tr -d '[:space:]')"
+          fi
+
+          BASE_SHA=$(gh api "repos/${REPO}/git/ref/heads/main" --jq '.object.sha')
+          echo "base_sha=${BASE_SHA}" >> "$GITHUB_OUTPUT"
+
+          if [ -z "$PR_NUM" ]; then
+            echo "authorized=true" >> "$GITHUB_OUTPUT"
+            echo "mode=main" >> "$GITHUB_OUTPUT"
+            echo "pr_number=" >> "$GITHUB_OUTPUT"
+            echo "head_sha=${BASE_SHA}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if ! printf '%s' "$PR_NUM" | grep -Eq '^[0-9]+$'; then
+            echo "Invalid pr_number: ${PR_NUM}"
             exit 1
           fi
-          git fetch origin "pull/${PR_NUMBER}/head:pr-${PR_NUMBER}"
-          git checkout "pr-${PR_NUMBER}" -- src/tbench_relay/suites/ || true
-          git checkout "pr-${PR_NUMBER}" -- submissions/ || true
+
+          HEAD_SHA=$(gh api "repos/${REPO}/pulls/${PR_NUM}" --jq '.head.sha')
+          CHANGED_FILES=$(gh api --paginate "repos/${REPO}/pulls/${PR_NUM}/files" --jq '.[].filename')
+          if printf '%s\n' "$CHANGED_FILES" | grep -Eq '^\.github/'; then
+            echo "Refusing maintainer-gated verification on PR #${PR_NUM} modifying .github/ workflows."
+            exit 1
+          fi
+
+          echo "authorized=true" >> "$GITHUB_OUTPUT"
+          echo "mode=pr" >> "$GITHUB_OUTPUT"
+          echo "pr_number=${PR_NUM}" >> "$GITHUB_OUTPUT"
+          echo "head_sha=${HEAD_SHA}" >> "$GITHUB_OUTPUT"
+
+  verify:
+    needs: authorize
+    if: needs.authorize.outputs.authorized == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout trusted pinned main harness (no persisted credentials)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.authorize.outputs.base_sha }}
+          persist-credentials: false
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Build isolated --network none Docker worker and grader images
+      - name: Install trusted base package and build isolated --network none Docker images
         run: |
-          pip install --upgrade pip
-          pip install --no-deps .
+          set -euo pipefail
+          python -m pip install --no-deps .
           docker build -f docker/worker.Dockerfile -t tbench-relay-worker:0.2 .
           docker build -f docker/grader.Dockerfile -t tbench-relay-grader:0.2 .
 
-      - name: Run full 9-phase verification inside isolated Docker (--network none)
-        # Note: API/verifier secrets stay strictly outside the untrusted container boundary.
+      - name: Verify canonical suites and example on trusted base
         run: |
+          set -euo pipefail
           relaybench verify --all --sandbox docker
+          relaybench verify --suite ./examples/patch-tristate-handoff --sandbox docker
 
-      - name: Verify PR leaderboard submissions (if any)
+      - name: Fetch pinned PR commit cleanly without git archive filtering (if PR run)
+        if: needs.authorize.outputs.mode == 'pr'
+        env:
+          REPO: ${{ github.repository }}
+          BASE_SHA: ${{ needs.authorize.outputs.base_sha }}
+          HEAD_SHA: ${{ needs.authorize.outputs.head_sha }}
         run: |
-          : > /tmp/submission_report.md
-          while IFS= read -r changed; do
-            case "$changed" in
-              submissions/*/submission.json)
-                if [ -f "$changed" ]; then
-                  relaybench verify-submission "$changed" --format markdown >> /tmp/submission_report.md
-                  printf "\n" >> /tmp/submission_report.md
-                fi
-                ;;
-            esac
-          done < /tmp/changed_files.txt
+          set -euo pipefail
+          mkdir -p /tmp/pr-candidate
+          git -C /tmp/pr-candidate init -q
+          git -C /tmp/pr-candidate remote add origin "https://github.com/${REPO}.git"
+          git -C /tmp/pr-candidate fetch --no-tags --depth=1 origin "${BASE_SHA}"
+          git -C /tmp/pr-candidate fetch --no-tags --depth=1 origin "${HEAD_SHA}"
+          git -C /tmp/pr-candidate diff --no-renames --name-only "${BASE_SHA}" "${HEAD_SHA}" > /tmp/changed_files.txt
+          if grep -Eq '^\.github/' /tmp/changed_files.txt; then
+            echo "Refusing pinned PR commit modifying .github/ workflows." >&2
+            exit 1
+          fi
+          git -C /tmp/pr-candidate -c core.symlinks=false checkout --detach -q "${HEAD_SHA}"
+
+      - name: Verify PR candidate suites, examples, and submissions (no tokens in env)
+        env:
+          MODE: ${{ needs.authorize.outputs.mode }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/relay-verify-report
+          : > /tmp/relay-verify-report/submission_report.md
+
+          if [ "$MODE" = "main" ]; then
+            shopt -s globstar nullglob
+            for sub in submissions/**/submission.json; do
+              relaybench verify-submission "$sub" --format markdown >> /tmp/relay-verify-report/submission_report.md
+              printf "\n" >> /tmp/relay-verify-report/submission_report.md
+            done
+            exit 0
+          fi
+
+          # Reconcile inventory: canonical 3 suites + all discovered task.toml (including hidden dirs)
+          if grep -Eq '^src/tbench_relay/suites/' /tmp/changed_files.txt; then
+            for req_slug in antigravity-moe-swarm cross-lab-lora-grad-checkpoint-relay ledger-settlement-relay; do
+              if [ ! -f "/tmp/pr-candidate/src/tbench_relay/suites/${req_slug}/task.toml" ]; then
+                echo "ERROR: Missing required canonical suite ${req_slug} in PR tree." >&2
+                exit 1
+              fi
+            done
+            while IFS= read -r -d '' toml_file; do
+              sdir="$(dirname "$toml_file")"
+              echo "Verifying PR candidate suite: ${sdir}"
+              relaybench verify --suite "$sdir" --sandbox docker
+            done < <(find /tmp/pr-candidate/src/tbench_relay/suites -mindepth 2 -maxdepth 2 -name task.toml -print0 | sort -z)
+          fi
+
+          if grep -Eq '^examples/' /tmp/changed_files.txt; then
+            if [ ! -f "/tmp/pr-candidate/examples/patch-tristate-handoff/task.toml" ]; then
+              echo "ERROR: Missing required example suite patch-tristate-handoff in PR tree." >&2
+              exit 1
+            fi
+            while IFS= read -r -d '' toml_file; do
+              edir="$(dirname "$toml_file")"
+              echo "Verifying PR candidate example: ${edir}"
+              relaybench verify --suite "$edir" --sandbox docker
+            done < <(find /tmp/pr-candidate/examples -mindepth 2 -maxdepth 2 -name task.toml -print0 | sort -z)
+          fi
+
+          shopt -s globstar nullglob
+          for sub in /tmp/pr-candidate/submissions/**/submission.json; do
+            echo "Verifying PR submission: ${sub}"
+            relaybench verify-submission "$sub" --format markdown >> /tmp/relay-verify-report/submission_report.md
+            printf "\n" >> /tmp/relay-verify-report/submission_report.md
+          done
+
+      - name: Upload sanitized verification report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: relay-verify-report
+          path: /tmp/relay-verify-report/submission_report.md
+          if-no-files-found: ignore
+
+  comment:
+    needs: [authorize, verify]
+    if: always() && needs.authorize.outputs.authorized == 'true' && needs.authorize.outputs.pr_number != ''
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Download verification report artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: relay-verify-report
+          path: /tmp/relay-verify-report
+        continue-on-error: true
 
       - name: Post summary comment on PR
-        if: always()
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ steps.pr.outputs.number }}
-          JOB_STATUS: ${{ job.status }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ needs.authorize.outputs.pr_number }}
+          HEAD_SHA: ${{ needs.authorize.outputs.head_sha }}
+          VERIFY_RESULT: ${{ needs.verify.result }}
         run: |
+          set -euo pipefail
           {
-            echo "Maintainer-gated isolated Docker 9-phase verification finished with status: **${JOB_STATUS}** (trusted base harness, \`--network none\` containers)."
-            if [ -s /tmp/submission_report.md ]; then
+            echo "Maintainer-gated isolated Docker 9-phase verification for commit \`${HEAD_SHA}\` finished with status: **${VERIFY_RESULT}** (trusted \`main\` harness, unprivileged verify job, \`--network none\` containers)."
+            if [ -s /tmp/relay-verify-report/submission_report.md ]; then
               echo ""
-              cat /tmp/submission_report.md
+              cat /tmp/relay-verify-report/submission_report.md
             fi
           } > /tmp/pr_comment.md
-          gh pr comment "$PR_NUMBER" --body-file /tmp/pr_comment.md
+          gh pr comment "$PR_NUMBER" --repo "$REPO" --body-file /tmp/pr_comment.md

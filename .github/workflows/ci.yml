@@ -18,6 +18,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
@@ -27,11 +29,12 @@ jobs:
         run: python -W error::SyntaxWarning -m compileall -q src tests
       - name: Run pytest
         run: pytest -v -p no:cacheprovider
-      - name: Verify packaged wheel outside repository root
+      - name: Verify packaged wheel and sdist outside repository root
         shell: bash
         run: |
+          set -euo pipefail
           python -m pip install build
-          python -m build --wheel --outdir /tmp/relay-dist
+          python -m build --wheel --sdist --outdir /tmp/relay-dist
           python -m venv /tmp/relay-iso
           if [ -x /tmp/relay-iso/bin/python ]; then
             ISO_PY=/tmp/relay-iso/bin/python
@@ -52,8 +55,29 @@ jobs:
       - name: Verify committed leaderboard submissions
         shell: bash
         run: |
+          set -euo pipefail
           shopt -s globstar nullglob
           for sub in submissions/**/submission.json; do
             echo "Verifying $sub"
             relaybench verify-submission "$sub"
           done
+
+  docker-verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install package and build isolated Docker worker and grader images
+        run: |
+          python -m pip install --no-deps .
+          docker build -f docker/worker.Dockerfile -t tbench-relay-worker:0.2 .
+          docker build -f docker/grader.Dockerfile -t tbench-relay-grader:0.2 .
+      - name: Verify all 3 packaged reference suites in --network none Docker
+        run: relaybench verify --all --sandbox docker
+      - name: Verify example suite in --network none Docker
+        run: relaybench verify --suite ./examples/patch-tristate-handoff --sandbox docker

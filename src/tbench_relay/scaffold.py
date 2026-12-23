@@ -227,7 +227,7 @@ def scaffold_new_task(
         "handoff_max_bytes = 16384\n"
         "min_stage_ablation_drop = 0.25\n"
         "regrade_max_diff = 0.0\n"
-        'default_chain = ["anthropic/claude-sonnet-4-6", "openai/gpt-5.4", "deepseek/deepseek-v3.2"]\n\n'
+        'default_chain = ["anthropic/claude-sonnet-4.6", "openai/gpt-5.4", "deepseek/deepseek-v3.2"]\n\n'
         + "\n\n".join(stage_blocks)
         + "\n"
     )

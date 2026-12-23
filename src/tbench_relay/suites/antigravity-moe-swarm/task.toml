@@ -25,7 +25,7 @@ handoff_path = "HANDOFF.md"
 handoff_max_bytes = 16384
 min_stage_ablation_drop = 0.25
 regrade_max_diff = 0.0
-default_chain = ["google/gemini-2.5-pro", "deepseek/deepseek-v3.2", "openai/gpt-5.4"]
+default_chain = ["anthropic/claude-sonnet-4.6", "deepseek/deepseek-v3.2", "openai/gpt-5.4"]
 
 [[relay.stages]]
 id = "01-architect"

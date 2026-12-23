@@ -12,8 +12,10 @@ def test_no_cross_version_silent_aliases() -> None:
     for bad in ("Opus 5.5 High", "Sonnet 5.5", "Haiku 5.5", "anthropic/claude-opus-5-5"):
         with pytest.raises(ValueError):
             resolve_model(bad)
+    # Same-model punctuation normalization (4-6 -> canonical OpenRouter 4.6) is allowed; cross-version is forbidden
     spec = resolve_model("anthropic/claude-sonnet-4-6")
-    assert spec.model_id == "anthropic/claude-sonnet-4-6"
+    assert spec.model_id == "anthropic/claude-sonnet-4.6"
+    assert resolve_model("anthropic/claude-sonnet-4.6").model_id == "anthropic/claude-sonnet-4.6"
     assert len(MODEL_REGISTRY) >= 10
 
 

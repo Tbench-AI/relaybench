@@ -14,6 +14,7 @@ from .eval import run_evaluation
 from .handoff import DEFAULT_HANDOFF_MAX_BYTES, HANDOFF_TEMPLATE, audit_handoff
 from .magrpo import export_magrpo_jsonl
 from .models import MODEL_REGISTRY
+from .providers.openrouter import DEFAULT_OPENROUTER_CHAT_URL
 from .report import (
     build_comparison,
     load_demo_handoff,
@@ -74,15 +75,20 @@ def _cmd_suites(args: argparse.Namespace) -> int:
 
 
 def _cmd_models(args: argparse.Namespace) -> int:
-    rows = [m.to_dict() for m in MODEL_REGISTRY if (not args.open_weights or m.weight_class == "open_weights")]
+    rows = [
+        m.to_dict()
+        for m in MODEL_REGISTRY
+        if (not args.open_weights or m.weight_class == "open_weights")
+        and (args.include_unserved or m.status == "active")
+    ]
     if args.format == "json":
         _emit_output(json.dumps({"models": rows}, indent=2), args.out)
         return 0
-    lines = [f"RELAYBENCH   {len(rows)} verified canonical model(s) (zero cross-version aliases)", ""]
+    lines = [f"RELAYBENCH   {len(rows)} canonical model(s) (zero cross-version aliases)", ""]
     for m in rows:
         lines.append(
             f"  {m['model_id']:<30}  {m['weight_class']:<12}  {m['capability_tier']:<10}  "
-            f"${m['input_usd_per_1m']:.2f}/${m['output_usd_per_1m']:.2f} per 1M"
+            f"[{m['status']:<8}]  ${m['input_usd_per_1m']:.2f}/${m['output_usd_per_1m']:.2f} per 1M"
         )
     _emit_output("\n".join(lines) + "\n", args.out)
     return 0
@@ -124,7 +130,12 @@ def _cmd_handoff(args: argparse.Namespace) -> int:
         md.append(f"\n> {result['note']}")
         _emit_output("\n".join(md) + "\n", args.out)
     else:
-        _emit_output(_render_handoff_terminal(label, result, explain=bool(getattr(args, "explain", False) or args.handoff_cmd == "lint")), args.out)
+        _emit_output(
+            _render_handoff_terminal(
+                label, result, explain=bool(getattr(args, "explain", False) or args.handoff_cmd == "lint")
+            ),
+            args.out,
+        )
 
     min_score = getattr(args, "min_score", 0)
     if not result["passed"] or result["score"] < min_score:
@@ -173,6 +184,8 @@ def _cmd_eval(args: argparse.Namespace) -> int:
         topology=args.topology,
         cli_template=args.cli_template,
         api_base_url=args.api_base_url,
+        max_budget_usd=args.max_budget_usd,
+        skip_preflight=bool(args.skip_preflight),
     )
     if args.out or args.format == "json":
         _emit_output(json.dumps(report, indent=2), args.out)
@@ -182,7 +195,7 @@ def _cmd_eval(args: argparse.Namespace) -> int:
         lines = [
             f"RELAYBENCH   Evaluation {report['run_id']}",
             f"             Driver={ex['driver_actual']}  Sandbox={ex['worker_sandbox']}  Coverage={ex['coverage']}  Provenance={ex['provenance']}",
-            f"             Mean Partial Credit={ov['mean_partial_credit'] * 100:.1f}%  Pass@1={ov['pass_at_1_rate'] * 100:.1f}%  Leaderboard Eligible={ex['leaderboard_eligible']}",
+            f"             Mean Partial Credit={ov['mean_partial_credit'] * 100:.1f}%  Pass@1={ov['pass_at_1_rate'] * 100:.1f}%  Spend=${ex['total_spend_usd']:.4f}  Leaderboard Eligible={ex['leaderboard_eligible']}",
             "",
         ]
         for t in report["tasks"]:
@@ -271,7 +284,7 @@ def _cmd_submit_pack(args: argparse.Namespace) -> int:
         _emit_output(serialized, args.out)
         m = pack["metrics"]
         sys.stdout.write(
-            f"RELAYBENCH   Sealed submission `{pack['submission_id']}` -> {args.out} "
+            f"RELAYBENCH   Packed submission `{pack['submission_id']}` -> {args.out} "
             f"(Mean={m['mean_partial_credit'] * 100:.1f}%, Pass@1={m['pass_at_1_rate'] * 100:.1f}%, "
             f"sha256={pack['submission_sha256'][:12]})\n"
         )
@@ -290,7 +303,7 @@ def _cmd_verify_submission(args: argparse.Namespace) -> int:
         s = res["summary"]
         status = "VALID" if res["valid"] else "INVALID"
         lines = [
-            f"RELAYBENCH   Submission verification: {status} ({s.get('submission_id', '-')})",
+            f"RELAYBENCH   Submission verification: {status} ({res.get('classification', status)}) [{s.get('submission_id', '-')}]",
             f"             Mean={float(s.get('mean_partial_credit', 0.0)) * 100:.1f}%  "
             f"Pass@1={float(s.get('pass_at_1_rate', 0.0)) * 100:.1f}%  "
             f"Cost=${float(s.get('mean_cost_usd', 0.0)):.4f}  "
@@ -316,8 +329,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_su.add_argument("--out", help="Optional output file path.")
     p_su.set_defaults(func=_cmd_suites)
 
-    p_mo = sub.add_parser("models", help="List canonical verified models (zero cross-version aliases).")
+    p_mo = sub.add_parser("models", help="List canonical models (zero cross-version aliases).")
     p_mo.add_argument("--open-weights", action="store_true", help="Filter to open-weight models only.")
+    p_mo.add_argument("--include-unserved", action="store_true", help="Include historical/unserved registry entries.")
     p_mo.add_argument("--format", choices=["terminal", "json"], default="terminal")
     p_mo.add_argument("--out", help="Optional output file path.")
     p_mo.set_defaults(func=_cmd_models)
@@ -360,7 +374,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_ev.add_argument("--sandbox", choices=["local", "docker"], default="local")
     p_ev.add_argument("--topology", choices=["sequential", "swarm_worktree"], default="sequential")
     p_ev.add_argument("--cli-template", help="Command template for --driver cli ({model}, {workspace}, {instruction}).")
-    p_ev.add_argument("--api-base-url", default="https://openrouter.ai/api/v1/chat/completions")
+    p_ev.add_argument("--api-base-url", default=DEFAULT_OPENROUTER_CHAT_URL)
+    p_ev.add_argument("--max-budget-usd", type=float, default=None, help="Hard cumulative spending cap for live API runs.")
+    p_ev.add_argument("--skip-preflight", action="store_true", help="Skip live OpenRouter /api/v1/models preflight check.")
     p_ev.add_argument("--format", choices=["terminal", "json"], default="terminal")
     p_ev.add_argument("--out", help="Write evaluation JSON artifact.")
     p_ev.set_defaults(func=_cmd_eval)
@@ -396,7 +412,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rp.add_argument("--out", help="Optional output file path.")
     p_rp.set_defaults(func=_cmd_report)
 
-    p_sp = sub.add_parser("submit-pack", help="Seal an evaluation artifact into a SHA-256 leaderboard submission bundle.")
+    p_sp = sub.add_parser("submit-pack", help="Pack an evaluation artifact into a SHA-256 content-hashed submission bundle.")
     p_sp.add_argument("--org", required=True, help="Organization or contributor name.")
     p_sp.add_argument("--target", required=True, help="Evaluated model chain, harness, or agent name.")
     p_sp.add_argument("--input", required=True, help="Evaluation JSON path (or demo:candidate / demo:base).")
@@ -406,7 +422,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sp.add_argument("--out", help="Destination path (e.g. submissions/<slug>/submission.json).")
     p_sp.set_defaults(func=_cmd_submit_pack)
 
-    p_vs = sub.add_parser("verify-submission", help="Verify schema, leak hygiene, metrics, and SHA-256 of a submission.")
+    p_vs = sub.add_parser("verify-submission", help="Verify schema, leak hygiene, metrics, and SHA-256 integrity digest of a submission.")
     p_vs.add_argument("path", help="Path to submission.json.")
     p_vs.add_argument("--format", choices=["terminal", "json", "markdown"], default="terminal")
     p_vs.add_argument("--out", help="Optional output file path.")

@@ -24,6 +24,12 @@ class TestStage01Architect(unittest.TestCase):
             if row["selected"]:
                 w_sum = sum(s["weight"] for s in row["selected"])
                 self.assertTrue(math.isclose(w_sum, 1.0, rel_tol=1e-9, abs_tol=1e-9))
+        # Row 0 top-2 logits are [3.0, 1.0]; retained softmax weights must match exp(2)/(exp(2)+1), not uniform 0.5
+        row0_sel = plan["assignments"][0]["selected"]
+        expected_w0 = math.exp(2.0) / (math.exp(2.0) + 1.0)
+        expected_w1 = 1.0 / (math.exp(2.0) + 1.0)
+        self.assertTrue(math.isclose(row0_sel[0]["weight"], expected_w0, rel_tol=1e-9))
+        self.assertTrue(math.isclose(row0_sel[1]["weight"], expected_w1, rel_tol=1e-9))
 
     def test_lowest_index_tie_breaking(self) -> None:
         logits = [

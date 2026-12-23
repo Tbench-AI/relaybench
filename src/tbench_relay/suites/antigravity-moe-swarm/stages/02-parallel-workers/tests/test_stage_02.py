@@ -12,9 +12,11 @@ import moe_router
 
 class TestStage02ParallelWorkers(unittest.TestCase):
     def setUp(self) -> None:
-        ep_path = Path(__file__).resolve().parents[4] / "workspace" / "ep_config.json"
+        ep_path = Path.cwd() / "ep_config.json"
         if not ep_path.exists():
-            ep_path = Path.cwd() / "ep_config.json"
+            parents = Path(__file__).resolve().parents
+            if len(parents) > 4:
+                ep_path = parents[4] / "workspace" / "ep_config.json"
         self.ep_config = json.loads(ep_path.read_text(encoding="utf-8"))
 
     def test_ep_rank_partition_and_ordering(self) -> None:
@@ -47,6 +49,16 @@ class TestStage02ParallelWorkers(unittest.TestCase):
         # Token 1: equal weights 0.5*2.0 + 0.5*4.0 = 3.0 -> [9.0, 18.0]
         self.assertTrue(math.isclose(out[1][0], 9.0, rel_tol=1e-7))
         self.assertTrue(math.isclose(out[1][1], 18.0, rel_tol=1e-7))
+
+        # Asymmetric weights must be weighted by softmax([3.0, 1.0]), NOT unweighted average
+        asym_logits = [[3.0, 1.0, -10.0, -10.0, -10.0, -10.0, -10.0, -10.0]]
+        asym_plan = moe_router.route_tokens(asym_logits, top_k=2, capacity_factor=2.0)
+        asym_out = moe_router.combine_expert_outputs([[1.0, 2.0]], asym_plan, [1.0, 5.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0])
+        w0 = math.exp(2.0) / (math.exp(2.0) + 1.0)
+        w1 = 1.0 / (math.exp(2.0) + 1.0)
+        expected_scale = w0 * 1.0 + w1 * 5.0
+        self.assertTrue(math.isclose(asym_out[0][0], expected_scale, rel_tol=1e-7))
+        self.assertTrue(math.isclose(asym_out[0][1], 2.0 * expected_scale, rel_tol=1e-7))
 
     def test_stage1_tie_invariants_preserved_across_8_experts(self) -> None:
         logits = [[1.0] * 8]
