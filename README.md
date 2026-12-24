@@ -6,6 +6,10 @@
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
 [![Zero Dependencies](https://img.shields.io/badge/runtime%20deps-0%20stdlib%20only-brightgreen.svg)](pyproject.toml)
 
+> **Live Leaderboard & Docs:** [relay.tbench.in](https://relay.tbench.in) · [Architecture Deep-Dive](https://tbench.in/blog/open-sourcing-relaybench-multi-agent-handoffs) · [Secret-Gated Verifiers](https://tbench.in/blog/secret-gated-verifiers-for-open-source-ai-benchmarks) · [GitHub Discussions](https://github.com/Tbench-AI/relaybench/discussions)
+
+**Measured Handoff Impact (across 20 offline `--network none` suites on [relay.tbench.in](https://relay.tbench.in)):** structured, lint-verified `HANDOFF.md` shifts lifted final multi-leg pass rate from **`47.0% -> 73.7%`** and cut cross-shift rewrite churn from **`22.0% -> 7.7%`** across 45 frontier & open-weight models and 11 CLI harnesses.
+
 Single-agent benchmarks measure one model in one uninterrupted context window. Real engineering is a relay race: context compacts, shifts end, models switch (Frontier Architect -> Open-Weight Worker -> Incident Closer), and broken handoffs silently destroy invariants.
 
 **Tbench RelayBench** gives you two things out of the box with **zero runtime dependencies** (pure Python 3.11+ stdlib):
@@ -131,6 +135,28 @@ jobs:
 - **Static score != empirical retention:** `relaybench handoff score` audits document quality statically; measuring actual downstream transfer requires paired trials via `relaybench eval`.
 - **Strictly binding compute budgets:** `relaybench route --budget-usd X` never silently clamps to a hidden minimum floor; infeasible budgets exit non-zero and report the exact minimum cost.
 - **Documentation:** See [docs/task-format.md](docs/task-format.md), [docs/scoring.md](docs/scoring.md), and [docs/provenance.md](docs/provenance.md).
+
+## Where We Need Help (Contributors Welcome)
+
+We actively need community PRs, new language/framework suites, harness adapters, and real model evaluation runs ([browse all issues](https://github.com/Tbench-AI/relaybench/issues) · [join Discussions](https://github.com/Tbench-AI/relaybench/discussions)):
+
+- **New Public Reference Suites (`good first issue` / `benchmark`):** Go gRPC backpressure & graceful shutdown, Rust async Tokio / lock-free queue migration, TypeScript/Next.js full-stack schema pivot, PostgreSQL/SQLite WAL recovery, and Kubernetes operator reconciliation handoffs (`relaybench new-task`).
+- **Parallel Execution Topologies (`help wanted`):** Isolated git worktree parallel worker execution (`--topology swarm_worktree`), deterministic merge-conflict adjudication, and fan-out/fan-in handoff scoring.
+- **Native Coding-Agent CLI Harness Drivers (`help wanted`):** Plug-and-play adapters for Claude Code, OpenAI Codex CLI, Aider, OpenHands, Goose, Cline, SWE-agent, and local Ollama / vLLM / SGLang endpoints.
+- **Formal Handoff Contracts & Redbox Integration:** Richer `relaybench contract check` / `contract verify` predicates (`Z3` + `redbox verify-pins` security invariants) and stale git-diff symbol/AST reference checks.
+- **Packaging, Docs & Official Leaderboard Runs:** PyPI Trusted Publisher + Homebrew tap, Windows/macOS Docker smoke fixtures, and submitting open-weight/frontier runs via `relaybench submit-pack`.
+
+---
+
+## Tbench Open-Source Ecosystem
+
+| Repository | Focus | License | Live Page |
+| --- | --- | --- | --- |
+| [**Tbench-AI/relaybench**](https://github.com/Tbench-AI/relaybench) | Multi-agent coding handoff benchmark, `HANDOFF.md` linter, formal handoff contracts & 45-model budget router | Apache-2.0 | [relay.tbench.in](https://relay.tbench.in) |
+| [**Tbench-AI/redbox**](https://github.com/Tbench-AI/redbox) | Stdio MCP security firewall (`redbox.lock`), SARIF scanner & 8-vector SafePass@1 benchmark | Apache-2.0 | [redbox.tbench.in](https://redbox.tbench.in) |
+| [**Tbench-AI/zero**](https://github.com/Tbench-AI/zero) | Z3-verified multi-vendor GPU kernel compiler (CUDA `sm_90a` WGMMA, ROCm HIP, Metal 3.1, Vulkan, C11) with physical H100 benchmarks | Apache-2.0 | [tbench.in/zero](https://tbench.in/zero) |
+
+---
 
 ## Leaderboard, Contributing & License
 
