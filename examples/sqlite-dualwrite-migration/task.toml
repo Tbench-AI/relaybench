@@ -1,0 +1,46 @@
+schema_version = "relay-0.1"
+
+[task]
+name = "tbench-relay/sqlite-dualwrite-migration"
+domain = "Database migration"
+ecosystem_focus = "Cross-Lab"
+description = "Hand off which column owns each write, then finish an interrupted migration without losing one."
+
+[verifier]
+timeout_sec = 240.0
+environment_mode = "separate"
+network_mode = "no-network"
+
+[environment]
+cpus = 2
+memory_mb = 2048
+storage_mb = 2048
+network_mode = "no-network"
+protected_globs = ["store.py"]
+
+[relay]
+topology = "sequential"
+cli_harnesses = ["agy-cli", "claude-code-cli", "codex-cli"]
+handoff_path = "HANDOFF.md"
+handoff_max_bytes = 16384
+min_stage_ablation_drop = 0.25
+regrade_max_diff = 0.0
+default_chain = ["anthropic/claude-sonnet-4.6", "openai/gpt-5.4"]
+
+[[relay.stages]]
+id = "01-ownership"
+kind = "design"
+role = "architect"
+timeout_sec = 300
+instruction = "stages/01-ownership/instruction.md"
+solution = "stages/01-ownership/solution/solve.py"
+verifier = "stages/01-ownership/tests/test_stage_01.py"
+
+[[relay.stages]]
+id = "02-migration"
+kind = "build"
+role = "worker"
+timeout_sec = 300
+instruction = "stages/02-migration/instruction.md"
+solution = "stages/02-migration/solution/solve.py"
+verifier = "stages/02-migration/tests/test_stage_02.py"
