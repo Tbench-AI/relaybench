@@ -144,6 +144,11 @@ def verify_leg_identity(
     driver: str,
 ) -> LegModelIdentity:
     """Confirm that the provider's returned model matches the resolved canonical model."""
+    if driver == "openai-compat":
+        return LegModelIdentity(
+            requested_model, resolved_model, returned_model, driver,
+            bool(returned_model and requested_model == resolved_model == returned_model),
+        )
     canonical_resolved = normalize_same_model_id(resolved_model)
     if driver in {"oracle", "nop"}:
         # Calibration drivers do not invoke a live LLM provider; identity_verified stays False.
@@ -168,6 +173,11 @@ def verify_leg_identity(
 def classify_chain(model_refs: Sequence[str]) -> dict[str, Any]:
     """Classify a model chain by canonical identities, lab diversity, and weight profile."""
     specs = [resolve_model(ref, allow_unregistered_provider_slug=True) for ref in model_refs]
+    return classify_specs(specs)
+
+
+def classify_specs(specs: Sequence[ModelSpec]) -> dict[str, Any]:
+    """Classify already resolved models without reinterpreting server-local IDs."""
     canonical_ids = [s.model_id for s in specs]
     labs = sorted({s.lab_family for s in specs})
     weights = {s.weight_class for s in specs}

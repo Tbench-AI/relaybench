@@ -27,7 +27,8 @@ from typing import Any
 from . import RELAY_SPEC_VERSION, RELAY_VERIFIER_VERSION
 from .handoff import audit_handoff
 from .metrics import aggregate_task_trials, compute_relay_metrics, is_clean_pass, is_trial_valid
-from .models import classify_chain, resolve_model, verify_leg_identity
+from .models import classify_specs, resolve_model, verify_leg_identity
+from .providers import openai_compat
 from .providers.openrouter import (
     DEFAULT_OPENROUTER_CHAT_URL,
     OpenRouterError,
@@ -177,13 +178,21 @@ def run_evaluation(
     topology: str = "sequential",
     cli_template: str | None = None,
     api_base_url: str = DEFAULT_OPENROUTER_CHAT_URL,
+    base_url: str | None = None,
     api_key: str | None = None,
     max_budget_usd: float | None = None,
     skip_preflight: bool = False,
 ) -> dict[str, Any]:
     """Run multi-trial evaluation with strict execution provenance, protected locks, and hard budget caps."""
-    if driver not in {"oracle", "nop", "openrouter", "cli"}:
+    if driver not in {"oracle", "nop", "openrouter", "openai-compat", "cli"}:
         raise ValueError(f"Unsupported driver: {driver!r}")
+    if driver == "openai-compat":
+        if not base_url:
+            raise ValueError("--base-url is required for openai-compat.")
+        if skip_preflight or max_budget_usd is not None or api_base_url != DEFAULT_OPENROUTER_CHAT_URL:
+            raise ValueError("openai-compat requires preflight and does not support --max-budget-usd or --api-base-url.")
+    elif base_url is not None:
+        raise ValueError("--base-url requires --driver openai-compat.")
     if trials < 1:
         raise ValueError("trials must be >= 1.")
     if max_budget_usd is not None:
@@ -212,7 +221,7 @@ def run_evaluation(
     resolved_api_key = api_key or os.environ.get("OPENROUTER_API_KEY") or ""
 
     suite_model_plans: list[tuple[dict[str, Any], list[str], list[Any]]] = []
-    unique_openrouter_models: list[str] = []
+    unique_models: list[str] = []
     for meta in selected:
         stage_models = list(chain) if chain else list(meta["default_chain"])
         if not stage_models:
@@ -220,17 +229,24 @@ def run_evaluation(
         if len(stage_models) < len(meta["stages"]):
             stage_models.extend([stage_models[-1]] * (len(meta["stages"]) - len(stage_models)))
         stage_models = stage_models[: len(meta["stages"])]
-        resolved_specs = [resolve_model(m, allow_unregistered_provider_slug=True) for m in stage_models]
+        if driver == "openai-compat":
+            resolved_specs = [openai_compat.local_spec(m) for m in stage_models]
+        else:
+            resolved_specs = [resolve_model(m, allow_unregistered_provider_slug=True) for m in stage_models]
         suite_model_plans.append((meta, stage_models, resolved_specs))
         for sp in resolved_specs:
-            if sp.model_id not in unique_openrouter_models:
-                unique_openrouter_models.append(sp.model_id)
+            if sp.model_id not in unique_models:
+                unique_models.append(sp.model_id)
 
     catalog_preflight: dict[str, dict[str, Any]] = {}
     preflight_checked = False
-    if driver == "openrouter" and not skip_preflight and _run_openrouter_stage is _default_openrouter_stage:
+    if driver == "openai-compat":
+        assert base_url
+        openai_compat.preflight(base_url, unique_models, api_key)
+        preflight_checked = True
+    elif driver == "openrouter" and not skip_preflight and _run_openrouter_stage is _default_openrouter_stage:
         catalog_preflight = preflight_openrouter_models(
-            unique_openrouter_models,
+            unique_models,
             api_base_url=api_base_url,
             api_key=resolved_api_key,
         )
@@ -309,7 +325,7 @@ def run_evaluation(
                                 trial_ws_tainted = True
                     elif driver == "nop":
                         pass
-                    elif driver == "openrouter":
+                    elif driver in {"openrouter", "openai-compat"}:
                         remaining = (
                             max(0.0, max_budget_usd - cumulative_spend_usd) if max_budget_usd is not None else None
                         )
@@ -330,7 +346,12 @@ def run_evaluation(
                         else:
                             inst_txt = (suite_dir / st["instruction"]).read_text(encoding="utf-8")
                             try:
-                                if _run_openrouter_stage is _default_openrouter_stage:
+                                if driver == "openai-compat":
+                                    assert base_url
+                                    raw_res = openai_compat.run_stage(
+                                        base_url, spec.model_id, inst_txt, ws, meta["protected_globs"], api_key
+                                    )
+                                elif _run_openrouter_stage is _default_openrouter_stage:
                                     raw_res = _run_openrouter_stage(
                                         model_id=spec.model_id,
                                         instruction_text=inst_txt,
@@ -579,7 +600,7 @@ def run_evaluation(
                 "name": meta["name"],
                 "domain": meta["domain"],
                 "topology_declared": meta["topology"],
-                "chain_profile": classify_chain([s.model_id for s in resolved_specs]),
+                "chain_profile": classify_specs(resolved_specs),
                 **agg,
             }
         )
@@ -599,6 +620,8 @@ def run_evaluation(
         else "partial"
     )
     observed_worker_sandbox = "host" if driver == "cli" else ("openrouter_api" if driver == "openrouter" else sandbox)
+    if driver == "openai-compat":
+        observed_worker_sandbox = "openai_compat_api"
     official_provider_endpoint = is_official_openrouter_url(api_base_url)
 
     if driver in {"oracle", "nop"}:
