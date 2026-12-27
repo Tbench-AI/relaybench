@@ -190,6 +190,7 @@ def _cmd_eval(args: argparse.Namespace) -> int:
         topology=args.topology,
         cli_template=args.cli_template,
         api_base_url=args.api_base_url,
+        base_url=args.base_url,
         max_budget_usd=args.max_budget_usd,
         skip_preflight=bool(args.skip_preflight),
     )
@@ -431,12 +432,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_ev = sub.add_parser("eval", help="Run honest multi-trial evaluation with provenance contract.")
     p_ev.add_argument("--suite", action="append", help="Suite slug or local folder (defaults to all).")
     p_ev.add_argument("--dir", help="Optional local suites directory.")
-    p_ev.add_argument("--driver", choices=["oracle", "nop", "openrouter", "cli"], default="oracle")
+    p_ev.add_argument("--driver", choices=["oracle", "nop", "openrouter", "openai-compat", "cli"], default="oracle")
     p_ev.add_argument("--chain", help="Comma-separated canonical model IDs per stage.")
     p_ev.add_argument("--trials", type=int, default=1)
     p_ev.add_argument("--sandbox", choices=["local", "docker"], default="local")
     p_ev.add_argument("--topology", choices=["sequential", "swarm_worktree"], default="sequential")
     p_ev.add_argument("--cli-template", help="Command template for --driver cli ({model}, {workspace}, {instruction}).")
+    p_ev.add_argument("--base-url", help="OpenAI-compatible API root, e.g. http://127.0.0.1:8000/v1")
     p_ev.add_argument("--api-base-url", default=DEFAULT_OPENROUTER_CHAT_URL)
     p_ev.add_argument("--max-budget-usd", type=float, default=None, help="Hard cumulative spending cap for live API runs.")
     p_ev.add_argument("--skip-preflight", action="store_true", help="Skip live OpenRouter /api/v1/models preflight check.")

@@ -574,22 +574,7 @@ def _resolve_token_prices(model_id: str, catalog_entry: Mapping[str, Any] | None
     return None, None
 
 
-def run_openrouter_stage(
-    *,
-    model_id: str,
-    instruction_text: str,
-    workspace: Path,
-    api_key: str,
-    base_url: str = DEFAULT_OPENROUTER_CHAT_URL,
-    timeout_sec: float = 120.0,
-    protected_globs: Sequence[str] = (),
-    catalog_entry: Mapping[str, Any] | None = None,
-    remaining_budget_usd: float | None = None,
-    max_retries: int = 3,
-    backoff_base_sec: float = 1.0,
-    sleep_fn: Callable[[float], None] = time.sleep,
-) -> dict[str, Any]:
-    """Execute one clean-context stage against OpenRouter with budget guard, retries, and transactional writes."""
+def stage_prompts(workspace: Path, instruction_text: str) -> tuple[str, str]:
     files_ctx: list[str] = []
     ws_root = workspace.resolve()
     for fp in sorted(ws_root.rglob("*")):
@@ -610,6 +595,27 @@ def run_openrouter_stage(
         + "\n\nEmit every created or updated file (including `HANDOFF.md`) wrapped in:\n"
         "=== FILE: relative/path.py ===\n<file contents>\n=== END FILE ===\n"
     )
+    return system_prompt, user_prompt
+
+
+def run_openrouter_stage(
+    *,
+    model_id: str,
+    instruction_text: str,
+    workspace: Path,
+    api_key: str,
+    base_url: str = DEFAULT_OPENROUTER_CHAT_URL,
+    timeout_sec: float = 120.0,
+    protected_globs: Sequence[str] = (),
+    catalog_entry: Mapping[str, Any] | None = None,
+    remaining_budget_usd: float | None = None,
+    max_retries: int = 3,
+    backoff_base_sec: float = 1.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    """Execute one clean-context stage against OpenRouter with budget guard, retries, and transactional writes."""
+    ws_root = workspace.resolve()
+    system_prompt, user_prompt = stage_prompts(ws_root, instruction_text)
     payload_obj: dict[str, Any] = {
         "model": model_id,
         "temperature": 0.0,
@@ -768,10 +774,22 @@ def run_openrouter_stage(
         billed_attempts.append(_compute_stage_cost(model_id=model_id, usage=usage, catalog_entry=catalog_entry))
     accounting = _merge_accounting(billed_attempts)
 
+    return apply_completion(data, returned_model, accounting, attempts, ws_root, protected_globs)
+
+
+def apply_completion(
+    data: Mapping[str, Any],
+    returned_model: str | None,
+    accounting: dict[str, Any],
+    attempts: int,
+    ws_root: Path,
+    protected_globs: Sequence[str],
+) -> dict[str, Any]:
+    """Validate a chat completion before applying its file blocks atomically."""
     choices = data.get("choices")
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], Mapping):
         raise OpenRouterError(
-            "OpenRouter response contained no valid choices.",
+            "Chat API response contained no valid choices.",
             error_code="MALFORMED_RESPONSE",
             accounting=accounting,
             returned_model=returned_model,
@@ -780,7 +798,7 @@ def run_openrouter_stage(
     choice0 = choices[0]
     if choice0.get("error"):
         raise OpenRouterError(
-            f"OpenRouter choice[0] returned error: {sanitize_public_error(str(choice0['error']))}",
+            f"Chat API choice[0] returned error: {sanitize_public_error(str(choice0['error']))}",
             error_code="PROVIDER_ERROR",
             accounting=accounting,
             returned_model=returned_model,
@@ -789,7 +807,7 @@ def run_openrouter_stage(
     finish_reason = str(choice0.get("finish_reason") or "").strip().lower() or None
     if finish_reason not in VALID_FINISH_REASONS:
         raise OpenRouterError(
-            f"OpenRouter completion ended with invalid/missing finish_reason={finish_reason!r}.",
+            f"Chat API completion ended with invalid/missing finish_reason={finish_reason!r}.",
             error_code="TRUNCATED_RESPONSE" if finish_reason == "length" else "MALFORMED_RESPONSE",
             accounting=accounting,
             returned_model=returned_model,
@@ -798,7 +816,7 @@ def run_openrouter_stage(
     message = choice0.get("message")
     if not isinstance(message, Mapping) or not isinstance(message.get("content"), str) or not message["content"].strip():
         raise OpenRouterError(
-            "OpenRouter choice[0].message.content missing or empty.",
+            "Chat API choice[0].message.content missing or empty.",
             error_code="MALFORMED_RESPONSE",
             accounting=accounting,
             returned_model=returned_model,

@@ -92,7 +92,7 @@ relaybench verify --suite ledger-settlement-relay --sandbox docker
 | `relaybench handoff lint HANDOFF.md --root .` | Lint byte cap, real file grounding, contradictions, smuggling, and sleeper injections |
 | `relaybench handoff score HANDOFF.md --root . --explain` | Static `0–100` document quality score with per-criterion checklist |
 | `relaybench verify --all [--static] [--sandbox docker]` | Run full 9-phase verification with structured unittest collection |
-| `relaybench eval --suite <slug> --driver oracle\|nop\|openrouter\|cli --trials 3 --out run.json` (pass `--cli-template "..."` when `--driver cli`) | Run multi-trial evaluation with explicit provenance and identity contract |
+| `relaybench eval --suite <slug> --driver oracle\|nop\|openrouter\|openai-compat\|cli --trials 3 --out run.json` (pass `--cli-template "..."` when `--driver cli`) | Run multi-trial evaluation with explicit provenance and identity contract |
 | `relaybench route --suite <slug> --budget-usd 0.50 [--open-weights]` | Compute strictly binding C-A-F per-stage model routing plan |
 | `relaybench magrpo-export --input run.json --out rollouts.jsonl` | Export true newline-delimited JSONL group-relative advantage trajectories |
 | `relaybench new-task my-relay --stages 3` | Scaffold a runnable multi-stage suite that passes `relaybench verify` out of the box |
@@ -103,6 +103,17 @@ relaybench verify --suite ledger-settlement-relay --sandbox docker
 | `relaybench contract verify <file.relay> --run run.json --suite <slug> --stage <id> [--pins pins.json]` | Enforce executable handoff contracts against RelayBench grader evidence and optional Redbox `verify-pins` JSON |
 
 ---
+
+## Evaluate a local OpenAI-compatible server
+
+Start a trusted server with a chat model, then replace `qwen2.5:7b` with the exact ID from its `GET /v1/models` response. Each stage sends the workspace and instructions to that server. Use Docker for grading model-generated code.
+
+```bash
+relaybench eval --suite ledger-settlement-relay --driver openai-compat --base-url http://127.0.0.1:8000/v1 --chain qwen2.5:7b --sandbox docker --out run.json
+relaybench magrpo-export --input run.json --out rollouts.jsonl
+```
+
+The driver checks the catalog before starting and rejects missing or mismatched response IDs before writing files. It never sends `OPENROUTER_API_KEY`. Local runs report token counts when available. A zero spend field means billing is untracked. These runs are ineligible for the official leaderboard.
 
 ## GitHub Action (PR Handoff Quality Gate)
 
@@ -142,7 +153,7 @@ We actively need community PRs, new language/framework suites, harness adapters,
 
 - **New Public Reference Suites (`good first issue` / `benchmark`):** Go gRPC backpressure & graceful shutdown, Rust async Tokio / lock-free queue migration, TypeScript/Next.js full-stack schema pivot, PostgreSQL/SQLite WAL recovery, and Kubernetes operator reconciliation handoffs (`relaybench new-task`).
 - **Parallel Execution Topologies (`help wanted`):** Isolated git worktree parallel worker execution (`--topology swarm_worktree`), deterministic merge-conflict adjudication, and fan-out/fan-in handoff scoring.
-- **Native Coding-Agent CLI Harness Drivers (`help wanted`):** Plug-and-play adapters for Claude Code, OpenAI Codex CLI, Aider, OpenHands, Goose, Cline, SWE-agent, and local Ollama / vLLM / SGLang endpoints.
+- **Native Coding-Agent CLI Harness Drivers (`help wanted`):** Plug-and-play adapters for Claude Code, OpenAI Codex CLI, Aider, OpenHands, Goose, Cline, and SWE-agent.
 - **Formal Handoff Contracts & Redbox Integration:** Richer `relaybench contract check` / `contract verify` predicates (`Z3` + `redbox verify-pins` security invariants) and stale git-diff symbol/AST reference checks.
 - **Packaging, Docs & Official Leaderboard Runs:** PyPI Trusted Publisher + Homebrew tap, Windows/macOS Docker smoke fixtures, and submitting open-weight/frontier runs via `relaybench submit-pack`.
 
