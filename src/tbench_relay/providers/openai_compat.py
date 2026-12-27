@@ -101,4 +101,12 @@ def run_stage(
             error_code="MODEL_MISMATCH", accounting=accounting,
             returned_model=returned if isinstance(returned, str) else None,
         )
-    return apply_completion(data, returned, accounting, attempts, workspace.resolve(), protected)
+    result = apply_completion(data, returned, accounting, attempts, workspace.resolve(), protected)
+    if not result["written_files"]:
+        raise OpenRouterError(
+            "Expected at least one === FILE: path === block ending with === END FILE ===.",
+            error_code="EDIT_PROTOCOL_ERROR",
+            accounting=accounting,
+            returned_model=returned,
+        )
+    return result

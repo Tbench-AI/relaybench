@@ -131,3 +131,27 @@ def test_mismatch_retains_failed_identity_in_export(endpoint, tmp_path):
     assert leg["error_code"] == "MODEL_MISMATCH"
     assert leg["identity"]["returned_model"] == "wrong"
     assert not leg["identity"]["identity_verified"]
+
+
+@pytest.mark.parametrize(
+    ("text", "expected_code"),
+    [
+        pytest.param("I would start with the ledger.", "EDIT_PROTOCOL_ERROR", id="prose"),
+        pytest.param("```python\nprint('hello')\n```", "EDIT_PROTOCOL_ERROR", id="markdown"),
+        pytest.param("=== FILE: HANDOFF.md ===\nunfinished", "TRUNCATED_RESPONSE", id="unclosed"),
+    ],
+)
+def test_invalid_edits_are_rejected(endpoint, tmp_path, text, expected_code):
+    url, requests, replies = endpoint
+    status, body = completion(MODEL)
+    body["choices"][0]["message"]["content"] = text
+    replies.append((status, body))
+
+    with pytest.raises(OpenRouterError) as error:
+        openai_compat.run_stage(url, MODEL, "edit", tmp_path, [], None)
+
+    assert error.value.error_code == expected_code
+    assert error.value.returned_model == MODEL
+    assert error.value.accounting["total_tokens"] == 12
+    assert not list(tmp_path.iterdir())
+    assert len(requests) == 1
