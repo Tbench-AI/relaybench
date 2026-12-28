@@ -2,58 +2,92 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Iterable
+from dataclasses import dataclass, replace
 from itertools import product
 from typing import Any
 
-from .model import BOOL_FACTS, INT_FACTS, Atom, BoolAtom, ContractError, ContractSpec, IntAtom
+from .model import (
+    BOOL_FACTS,
+    INT_FACTS,
+    ORDERED_INT_FACTS,
+    Atom,
+    BoolAtom,
+    ContractError,
+    ContractSpec,
+    IntAtom,
+    RelAtom,
+)
+
+_ZERO = ""
+_NEGATED_OPS: dict[str, tuple[str, ...]] = {
+    "==": ("<", ">"),
+    ">=": ("<",),
+    "<=": (">",),
+    ">": ("<=",),
+    "<": (">=",),
+}
 
 
-def _min_hi(a: int | None, b: int | None) -> int | None:
-    if a is None:
-        return b
-    if b is None:
-        return a
-    return a if a < b else b
+@dataclass(frozen=True)
+class _Difference:
+    """Integer constraint `lhs - rhs <= limit`, where `_ZERO` stands for the constant 0."""
+
+    lhs: str
+    rhs: str
+    limit: int
 
 
-@dataclass
-class _Interval:
-    lo: int
-    hi: int | None  # None denotes unbounded above (+infinity)
+def _differences(lhs: str, op: str, rhs: str, offset: int) -> tuple[_Difference, ...]:
+    if op == "==":
+        return _Difference(lhs, rhs, offset), _Difference(rhs, lhs, -offset)
+    if op == "<=":
+        return (_Difference(lhs, rhs, offset),)
+    if op == "<":
+        return (_Difference(lhs, rhs, offset - 1),)
+    if op == ">=":
+        return (_Difference(rhs, lhs, -offset),)
+    if op == ">":
+        return (_Difference(rhs, lhs, -offset - 1),)
+    raise ContractError(f"Unsupported comparison operator `{op}`.")
 
-    def intersect(self, lo: int, hi: int | None) -> None:
-        if lo > self.lo:
-            self.lo = lo
-        self.hi = _min_hi(self.hi, hi)
 
-    def empty(self) -> bool:
-        return self.hi is not None and self.lo > self.hi
+def _atom_differences(atom: Atom) -> tuple[_Difference, ...]:
+    if isinstance(atom, IntAtom):
+        return _differences(atom.fact, atom.op, _ZERO, atom.value)
+    if isinstance(atom, RelAtom):
+        return _differences(atom.lhs, atom.op, atom.rhs, atom.offset)
+    return ()
 
 
-def _apply_int_constraint(iv: _Interval, op: str, value: int, *, negate: bool) -> None:
-    if not negate:
-        if op == "==":
-            iv.intersect(value, value)
-        elif op == ">=":
-            iv.intersect(value, None)
-        elif op == "<=":
-            iv.intersect(0, value)
-        elif op == ">":
-            iv.intersect(value + 1, None)
-        elif op == "<":
-            iv.intersect(0, value - 1)
-    else:
-        if op == ">=":
-            iv.intersect(0, value - 1)
-        elif op == "<=":
-            iv.intersect(value + 1, None)
-        elif op == ">":
-            iv.intersect(0, value)
-        elif op == "<":
-            iv.intersect(value, None)
-        else:
-            raise ContractError("Negation of `==` must be split into `<` and `>` branches.")
+def _domain_differences() -> list[_Difference]:
+    out: list[_Difference] = []
+    for name, (lo, hi) in INT_FACTS.items():
+        out.extend(_differences(name, ">=", _ZERO, lo))
+        if hi is not None:
+            out.extend(_differences(name, "<=", _ZERO, hi))
+    for smaller, larger in ORDERED_INT_FACTS:
+        out.extend(_differences(smaller, "<=", larger, 0))
+    return out
+
+
+def _least_solution(constraints: Iterable[_Difference]) -> dict[str, int] | None:
+    """Return the componentwise-least integer solution via Bellman-Ford, or None on a contradictory cycle."""
+    edges = tuple(constraints)
+    values = {_ZERO: 0, **{name: lo for name, (lo, _) in INT_FACTS.items()}}
+    for _ in range(len(values)):
+        changed = False
+        for edge in edges:
+            lower_bound = values[edge.lhs] - edge.limit
+            if lower_bound > values[edge.rhs]:
+                if edge.rhs == _ZERO:
+                    return None
+                values[edge.rhs] = lower_bound
+                changed = True
+        if not changed:
+            del values[_ZERO]
+            return values
+    return None
 
 
 def _solve_conjunction_witness(
@@ -61,48 +95,26 @@ def _solve_conjunction_witness(
     negated_atom: Atom | None = None,
 ) -> dict[str, bool | int] | None:
     """Return a concrete witness satisfying D ∧ positive_atoms ∧ (¬negated_atom if provided), else None."""
-    # Handle ¬(x == v) as two disjoint branches: (x < v) OR (x > v)
-    if isinstance(negated_atom, IntAtom) and negated_atom.op == "==":
-        branch_lt = _solve_conjunction_witness(
-            positive_atoms + (IntAtom(negated_atom.fact, "<", negated_atom.value, negated_atom.line),),
-            None,
-        )
-        if branch_lt is not None:
-            return branch_lt
-        return _solve_conjunction_witness(
-            positive_atoms + (IntAtom(negated_atom.fact, ">", negated_atom.value, negated_atom.line),),
-            None,
-        )
+    if isinstance(negated_atom, (IntAtom, RelAtom)):
+        for op in _NEGATED_OPS[negated_atom.op]:
+            witness = _solve_conjunction_witness(positive_atoms + (replace(negated_atom, op=op),))
+            if witness is not None:
+                return witness
+        return None
 
-    # Fixed boolean requirements from positive_atoms and negated_atom
-    req_bool: dict[str, bool] = {}
+    required_true = {atom.fact for atom in positive_atoms if isinstance(atom, BoolAtom)}
+    required_false = {negated_atom.fact} if negated_atom is not None else set()
+    if required_true & required_false:
+        return None
+
+    base = _domain_differences()
     for atom in positive_atoms:
-        if isinstance(atom, BoolAtom):
-            prev = req_bool.get(atom.fact)
-            if prev is not None and prev is not True:
-                return None
-            req_bool[atom.fact] = True
-    if isinstance(negated_atom, BoolAtom):
-        prev = req_bool.get(negated_atom.fact)
-        if prev is not None and prev is not False:
-            return None
-        req_bool[negated_atom.fact] = False
-
-    # Base integer intervals from domain D + atoms
-    base_ivs: dict[str, _Interval] = {
-        k: _Interval(lo, hi) for k, (lo, hi) in INT_FACTS.items()
-    }
-    for atom in positive_atoms:
-        if isinstance(atom, IntAtom):
-            _apply_int_constraint(base_ivs[atom.fact], atom.op, atom.value, negate=False)
-    if isinstance(negated_atom, IntAtom):
-        _apply_int_constraint(base_ivs[negated_atom.fact], negated_atom.op, negated_atom.value, negate=True)
-
-    if any(iv.empty() for iv in base_ivs.values()):
+        base.extend(_atom_differences(atom))
+    if _least_solution(base) is None:
         return None
 
     # Enumerate valid boolean assignments (at most 2^5 = 32 combinations; deterministic order prefers False)
-    choices = [([req_bool[f]] if f in req_bool else [False, True]) for f in BOOL_FACTS]
+    choices = [[True] if f in required_true else [False] if f in required_false else [False, True] for f in BOOL_FACTS]
     for combo in product(*choices):
         bvals = dict(zip(BOOL_FACTS, combo, strict=True))
         # Domain implication: tests_passed => stage_ok ∧ grader_ok ∧ protected_files_intact
@@ -111,43 +123,17 @@ def _solve_conjunction_witness(
         ):
             continue
 
-        ivs = {k: _Interval(v.lo, v.hi) for k, v in base_ivs.items()}
-
+        constraints = list(base)
         # Domain implication: pins_verified => matched_pins >= 1
         if bvals["pins_verified"]:
-            ivs["matched_pins"].intersect(1, None)
-
-        # Domain relation between passed_tests and total_tests
+            constraints.extend(_differences("matched_pins", ">=", _ZERO, 1))
         if bvals["tests_passed"]:
-            ivs["total_tests"].intersect(1, None)
-            lo = max(ivs["passed_tests"].lo, ivs["total_tests"].lo)
-            hi = _min_hi(ivs["passed_tests"].hi, ivs["total_tests"].hi)
-            ivs["passed_tests"].intersect(lo, hi)
-            ivs["total_tests"].intersect(lo, hi)
-        else:
-            # Always passed_tests <= total_tests
-            ivs["passed_tests"].intersect(0, ivs["total_tests"].hi)
-            ivs["total_tests"].intersect(ivs["passed_tests"].lo, None)
+            constraints.extend(_differences("total_tests", ">=", _ZERO, 1))
+            constraints.extend(_differences("passed_tests", "==", "total_tests", 0))
 
-        if any(iv.empty() for iv in ivs.values()):
-            continue
-
-        # Construct concrete minimal witness
-        if bvals["tests_passed"]:
-            p_val = ivs["passed_tests"].lo
-            t_val = p_val
-        else:
-            p_val = ivs["passed_tests"].lo
-            t_val = max(ivs["total_tests"].lo, p_val)
-            if ivs["total_tests"].hi is not None and t_val > ivs["total_tests"].hi:
-                continue
-
-        witness: dict[str, bool | int] = dict(bvals)
-        witness["passed_tests"] = p_val
-        witness["total_tests"] = t_val
-        witness["handoff_doc_score"] = ivs["handoff_doc_score"].lo
-        witness["matched_pins"] = ivs["matched_pins"].lo
-        return witness
+        solution = _least_solution(constraints)
+        if solution is not None:
+            return {**bvals, **solution}
 
     return None
 

@@ -4,7 +4,18 @@ from __future__ import annotations
 
 from typing import Any
 
-from .model import BOOL_FACTS, INT_FACTS, Atom, BoolAtom, ContractError, ContractSpec, IntAtom
+from .model import (
+    BOOL_FACTS,
+    INT_FACTS,
+    ORDERED_INT_FACTS,
+    Atom,
+    BoolAtom,
+    ContractError,
+    ContractSpec,
+    IntAtom,
+    RelAtom,
+    compare,
+)
 
 
 def _import_z3() -> Any:
@@ -30,7 +41,8 @@ def _build_env(z3: Any) -> tuple[dict[str, Any], list[Any]]:
             domain.append(v <= hi)
 
     # Exact domain consistency constraints matching stdlib backend
-    domain.append(vars_map["passed_tests"] <= vars_map["total_tests"])
+    for smaller, larger in ORDERED_INT_FACTS:
+        domain.append(vars_map[smaller] <= vars_map[larger])
     domain.append(
         z3.Implies(
             vars_map["tests_passed"],
@@ -51,17 +63,9 @@ def _encode_atom(z3: Any, vars_map: dict[str, Any], atom: Atom) -> Any:
     if isinstance(atom, BoolAtom):
         return vars_map[atom.fact]
     if isinstance(atom, IntAtom):
-        v = vars_map[atom.fact]
-        if atom.op == "==":
-            return v == atom.value
-        if atom.op == ">=":
-            return v >= atom.value
-        if atom.op == "<=":
-            return v <= atom.value
-        if atom.op == ">":
-            return v > atom.value
-        if atom.op == "<":
-            return v < atom.value
+        return compare(atom.op, vars_map[atom.fact], atom.value)
+    if isinstance(atom, RelAtom):
+        return compare(atom.op, vars_map[atom.lhs], vars_map[atom.rhs] + atom.offset)
     raise ContractError(f"Unsupported atom `{atom}`.")
 
 

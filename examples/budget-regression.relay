@@ -1,0 +1,17 @@
+handoff BudgetedSettlement
+from Worker
+ensures
+    stage_index > prev_stage_index
+    and passed_tests >= prev_passed_tests
+    and score_bps >= prev_score_bps
+    and elapsed_sec <= max_elapsed_sec
+    and handoff_bytes <= 8192
+    and cost_millicents <= 5000
+to Reviewer
+requires
+    stage_index >= prev_stage_index + 1
+    and total_tests >= prev_passed_tests
+    and score_bps >= prev_score_bps - 250
+    and elapsed_sec - max_elapsed_sec <= 0
+    and handoff_bytes <= 16384
+    and cost_millicents <= 10000

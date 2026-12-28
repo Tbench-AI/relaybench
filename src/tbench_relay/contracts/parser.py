@@ -15,6 +15,7 @@ from .model import (
     ContractError,
     ContractSpec,
     IntAtom,
+    RelAtom,
 )
 
 _TOKEN_RE = re.compile(
@@ -22,6 +23,7 @@ _TOKEN_RE = re.compile(
     (?P<COMMENT>\#[^\n]*)
     |(?P<OP>==|>=|<=|>|<)
     |(?P<INT>-?[0-9]+)
+    |(?P<SIGN>[+-])
     |(?P<IDENT>[A-Za-z_][A-Za-z0-9_]*)
     |(?P<WS>[ \t\r\n]+)
     |(?P<BAD>.)
@@ -95,6 +97,57 @@ class _Parser:
             )
         return tok.text
 
+    def _unknown_fact(self, tok: _Tok) -> ContractError:
+        allowed = ", ".join(list(BOOL_FACTS) + sorted(INT_FACTS))
+        return ContractError(
+            f"{self._source}:{tok.line}:{tok.col}: unknown fact `{tok.text}`. Allowed facts: {allowed}."
+        )
+
+    def _require_int_fact(self, tok: _Tok) -> str:
+        if tok.text in BOOL_FACTS:
+            raise ContractError(
+                f"{self._source}:{tok.line}:{tok.col}: boolean fact `{tok.text}` cannot be used in an integer comparison."
+            )
+        if tok.kind != "IDENT" or tok.text in _KEYWORDS:
+            raise ContractError(
+                f"{self._source}:{tok.line}:{tok.col}: expected integer fact name, got `{tok.text}`."
+            )
+        if tok.text not in INT_FACTS:
+            raise self._unknown_fact(tok)
+        return tok.text
+
+    def _parse_offset(self) -> int:
+        nxt = self._peek()
+        if nxt is None:
+            return 0
+        if nxt.kind == "INT" and nxt.text.startswith("-"):
+            self._pop()
+            return int(nxt.text)
+        if nxt.kind != "SIGN":
+            return 0
+        self._pop()
+        val_tok = self._pop()
+        if val_tok.kind != "INT" or val_tok.text.startswith("-"):
+            raise ContractError(
+                f"{self._source}:{val_tok.line}:{val_tok.col}: expected non-negative integer offset after `{nxt.text}`, got `{val_tok.text}`."
+            )
+        return int(val_tok.text) if nxt.text == "+" else -int(val_tok.text)
+
+    def _parse_difference(self, lhs_tok: _Tok) -> RelAtom:
+        rhs = self._require_int_fact(self._pop())
+        op_tok = self._pop()
+        expr = f"{lhs_tok.text} - {rhs}"
+        if op_tok.kind != "OP":
+            raise ContractError(
+                f"{self._source}:{op_tok.line}:{op_tok.col}: difference `{expr}` requires comparison operator (==, >=, <=, >, <), got `{op_tok.text}`."
+            )
+        val_tok = self._pop()
+        if val_tok.kind != "INT":
+            raise ContractError(
+                f"{self._source}:{val_tok.line}:{val_tok.col}: expected integer literal after `{expr} {op_tok.text}`, got `{val_tok.text}`."
+            )
+        return RelAtom(lhs=lhs_tok.text, op=op_tok.text, rhs=rhs, offset=int(val_tok.text), line=lhs_tok.line)
+
     def _parse_atom(self) -> Atom:
         tok = self._pop()
         if tok.kind != "IDENT":
@@ -111,15 +164,22 @@ class _Parser:
             return BoolAtom(fact=fact, line=tok.line)
 
         if fact in INT_FACTS:
+            nxt = self._peek()
+            if nxt is not None and nxt.kind == "SIGN" and nxt.text == "-":
+                self._pop()
+                return self._parse_difference(tok)
             op_tok = self._pop()
             if op_tok.kind != "OP" or op_tok.text not in COMPARISON_OPS:
                 raise ContractError(
                     f"{self._source}:{op_tok.line}:{op_tok.col}: integer fact `{fact}` requires comparison operator (==, >=, <=, >, <), got `{op_tok.text}`."
                 )
             val_tok = self._pop()
+            if val_tok.kind == "IDENT" and val_tok.text not in _KEYWORDS:
+                rhs = self._require_int_fact(val_tok)
+                return RelAtom(lhs=fact, op=op_tok.text, rhs=rhs, offset=self._parse_offset(), line=tok.line)
             if val_tok.kind != "INT":
                 raise ContractError(
-                    f"{self._source}:{val_tok.line}:{val_tok.col}: expected integer literal after `{fact} {op_tok.text}`, got `{val_tok.text}`."
+                    f"{self._source}:{val_tok.line}:{val_tok.col}: expected integer literal or integer fact after `{fact} {op_tok.text}`, got `{val_tok.text}`."
                 )
             val = int(val_tok.text)
             if val < 0:
@@ -128,10 +188,7 @@ class _Parser:
                 )
             return IntAtom(fact=fact, op=op_tok.text, value=val, line=tok.line)
 
-        allowed = ", ".join(list(BOOL_FACTS) + sorted(INT_FACTS))
-        raise ContractError(
-            f"{self._source}:{tok.line}:{tok.col}: unknown fact `{fact}`. Allowed facts: {allowed}."
-        )
+        raise self._unknown_fact(tok)
 
     def _parse_conjunction(self) -> tuple[Atom, ...]:
         atoms: list[Atom] = [self._parse_atom()]

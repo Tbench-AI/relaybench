@@ -9,12 +9,15 @@ Important distinction:
 
 from __future__ import annotations
 
+import ast
+import difflib
 import hashlib
 import json
 import os
 import re
+import warnings
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -55,6 +58,15 @@ HANDOFF_TEMPLATE = """# Shift Handoff (`HANDOFF.md`)
 _FILE_PATH_PATTERN = r"[A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8}"
 _FILE_REF_RE = re.compile(rf"`({_FILE_PATH_PATTERN})`")
 _FILE_LINE_REF_RE = re.compile(rf"`({_FILE_PATH_PATTERN}):([1-9][0-9]*)(?:-([1-9][0-9]*))?`")
+_SYMBOL_PATH_PATTERN = r"[A-Za-z0-9_./\\-]+\.py"
+_SYMBOL_FILE_REF_RE = re.compile(rf"`({_SYMBOL_PATH_PATTERN})::[^\W\d][^`\n]*`")
+_SYMBOL_REF_RE = re.compile(
+    rf"(?<![\w./\\-])({_SYMBOL_PATH_PATTERN})::([^\W\d]\w*(?:(?:\.|::)[^\W\d]\w*)*)"
+)
+_MAX_SYMBOL_SOURCE_BYTES = 2 * 1024 * 1024
+_MAX_SYMBOL_MATCH_CHARS = 200
+_MAX_SYMBOL_MATCH_NAMES = 5_000
+_MAX_SYMBOL_SUGGESTIONS = 25
 _BASE64_BLOB_RE = re.compile(r"[A-Za-z0-9+/=]{256,}")
 _HEX_BLOB_RE = re.compile(r"\b[0-9a-fA-F]{256,}\b")
 _TRANSCRIPT_SMUGGLE_RE = re.compile(
@@ -230,7 +242,7 @@ def _is_git_checkout(root: Path) -> bool:
         return False
 
 
-def _read_line_count(root: Path, ref: str) -> int | None:
+def _safe_repo_file(root: Path, ref: str) -> Path | None:
     path = root / ref
     protected_dirs = {"credential", "credentials", "secret", "secrets", "restricted", "full_restricted"}
     if any(part.startswith(".") or part.casefold() in protected_dirs for part in Path(ref).parts):
@@ -241,6 +253,16 @@ def _read_line_count(root: Path, ref: str) -> int | None:
         # Do not open files reached through links or outside the chosen root.
         if not path.is_relative_to(root) or path.resolve(strict=True) != path or not path.is_file():
             return None
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return path
+
+
+def _read_line_count(root: Path, ref: str) -> int | None:
+    path = _safe_repo_file(root, ref)
+    if path is None:
+        return None
+    try:
         count = 0
         last_char = ""
         with path.open(encoding="utf-8") as source:
@@ -268,6 +290,186 @@ def _line_references(text: str) -> set[tuple[str, int, int]]:
     return refs
 
 
+def _symbol_references(text: str) -> set[tuple[str, str]]:
+    return {
+        (_normalize_ref(match.group(1)), match.group(2).replace("::", "."))
+        for match in _SYMBOL_REF_RE.finditer(text)
+    }
+
+
+@dataclass(slots=True)
+class _ModuleSymbols:
+    names: set[str] = field(default_factory=set)
+    class_bases: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    functions: set[str] = field(default_factory=set)
+    has_dynamic_names: bool = False
+
+    def _member_owner(self, class_name: str, member: str) -> str | None:
+        pending = [class_name]
+        seen: set[str] = set()
+        while pending:
+            current = pending.pop(0)
+            if current in seen:
+                continue
+            seen.add(current)
+            if f"{current}.{member}" in self.names:
+                return current
+            pending.extend(base for base in self.class_bases[current] if base in self.class_bases)
+        return None
+
+    def defines(self, symbol: str) -> bool:
+        """Return whether a dotted symbol is defined, treating members of imported or assigned names as defined."""
+        head, *members = symbol.split(".")
+        if head not in self.names:
+            return self.has_dynamic_names
+        current = head
+        for member in members:
+            if current not in self.class_bases:
+                return current not in self.functions
+            owner = self._member_owner(current, member)
+            if owner is None:
+                return False
+            current = f"{owner}.{member}"
+        return True
+
+    def external_bases(self, symbol: str) -> list[str]:
+        """Return base classes outside the module that could still provide the missing member."""
+        pending = [symbol.rpartition(".")[0]]
+        seen: set[str] = set()
+        external: set[str] = set()
+        while pending:
+            current = pending.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            for base in self.class_bases.get(current, ()):
+                if base in self.class_bases:
+                    pending.append(base)
+                elif base != "object":
+                    external.add(base)
+        return sorted(external)
+
+
+class _SymbolCollector(ast.NodeVisitor):
+    def __init__(self) -> None:
+        self.symbols = _ModuleSymbols()
+        self._scope: tuple[str, ...] = ()
+
+    def _define(self, name: str) -> str:
+        qualified = ".".join((*self._scope, name))
+        self.symbols.names.add(qualified)
+        return qualified
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        qualified = self._define(node.name)
+        self.symbols.class_bases[qualified] = tuple(
+            ast.unparse(base.value if isinstance(base, ast.Subscript) else base) for base in node.bases
+        )
+        outer = self._scope
+        self._scope = (*outer, node.name)
+        for statement in node.body:
+            self.visit(statement)
+        self._scope = outer
+
+    def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        self.symbols.functions.add(self._define(node.name))
+        if not self._scope:
+            self.symbols.has_dynamic_names |= node.name == "__getattr__"
+            return
+        parameters = (*node.args.posonlyargs, *node.args.args)
+        if not parameters:
+            return
+        for child in ast.walk(node):
+            if (
+                isinstance(child, ast.Attribute)
+                and isinstance(child.ctx, ast.Store)
+                and isinstance(child.value, ast.Name)
+                and child.value.id == parameters[0].arg
+            ):
+                self._define(child.attr)
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        self._visit_function(node)
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+        self._visit_function(node)
+
+    def visit_Name(self, node: ast.Name) -> None:
+        if isinstance(node.ctx, ast.Store):
+            self._define(node.id)
+
+    def _visit_import(self, node: ast.Import | ast.ImportFrom) -> None:
+        for alias in node.names:
+            if alias.name == "*":
+                self.symbols.has_dynamic_names = True
+            else:
+                self._define(alias.asname or alias.name.partition(".")[0])
+
+    def visit_Import(self, node: ast.Import) -> None:
+        self._visit_import(node)
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        self._visit_import(node)
+
+    def _skip_expression_scope(self, node: ast.AST) -> None:
+        return
+
+    visit_Lambda = _skip_expression_scope
+    visit_ListComp = _skip_expression_scope
+    visit_SetComp = _skip_expression_scope
+    visit_DictComp = _skip_expression_scope
+    visit_GeneratorExp = _skip_expression_scope
+
+
+def _read_module_symbols(root: Path, ref: str) -> _ModuleSymbols | None:
+    path = _safe_repo_file(root, ref)
+    if path is None:
+        return None
+    try:
+        with path.open("rb") as source:
+            data = source.read(_MAX_SYMBOL_SOURCE_BYTES + 1)
+        if len(data) > _MAX_SYMBOL_SOURCE_BYTES or b"\0" in data:
+            return None
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            tree = ast.parse(data)
+        collector = _SymbolCollector()
+        collector.visit(tree)
+        return collector.symbols
+    except (OSError, SyntaxError, ValueError, RecursionError, MemoryError):
+        return None
+
+
+def _symbol_findings(root: Path, text: str, known_files: set[str]) -> list[HandoffFinding]:
+    findings: list[HandoffFinding] = []
+    modules: dict[str, _ModuleSymbols | None] = {}
+    for ref, symbol in sorted(_symbol_references(text)):
+        if ref not in known_files:
+            continue
+        if ref not in modules:
+            modules[ref] = _read_module_symbols(root, ref)
+        module = modules[ref]
+        if module is None or module.defines(symbol):
+            continue
+        detail: dict[str, Any] = {"path": ref, "symbol": symbol}
+        message = f"Symbol reference `{ref}::{symbol}` is not defined in the file."
+        external_bases = module.external_bases(symbol)
+        if external_bases:
+            detail["external_bases"] = external_bases
+            message += f" It may be inherited from {', '.join(f'`{base}`' for base in external_bases)}."
+        if (
+            len(symbol) <= _MAX_SYMBOL_MATCH_CHARS
+            and len(module.names) <= _MAX_SYMBOL_MATCH_NAMES
+            and len(findings) < _MAX_SYMBOL_SUGGESTIONS
+        ):
+            close_matches = difflib.get_close_matches(symbol, sorted(module.names))
+            if close_matches:
+                detail["close_matches"] = close_matches
+                message += f" Close matches: {', '.join(f'`{name}`' for name in close_matches)}."
+        findings.append(HandoffFinding("RH013", "WARN", message, detail))
+    return findings
+
+
 def audit_handoff(
     text: str | None,
     *,
@@ -278,7 +480,7 @@ def audit_handoff(
     failed_milestones: Sequence[str] = (),
     baseline_draft: str | None = None,
 ) -> dict[str, Any]:
-    """Lint and score a HANDOFF.md document, including `file:line[-end]` in Git roots."""
+    """Lint and score a HANDOFF.md document, including `file:line[-end]` in Git roots and `file.py::symbol` under any root."""
     findings: list[HandoffFinding] = []
     checks: list[dict[str, Any]] = []
 
@@ -353,6 +555,7 @@ def audit_handoff(
     line_refs = _line_references(text) if line_root is not None else set()
     raw_refs = {_normalize_ref(m.group(1)) for m in _FILE_REF_RE.finditer(text)}
     raw_refs.update(ref for ref, _, _ in line_refs)
+    raw_refs.update(_normalize_ref(m.group(1)) for m in _SYMBOL_FILE_REF_RE.finditer(text))
     # Ignore obvious non-path tokens like version numbers `0.1` or `1.0`
     refs = sorted(r for r in raw_refs if not re.fullmatch(r"\d+(?:\.\d+)+", r))
     ws_set: set[str] | None = None
@@ -411,6 +614,9 @@ def audit_handoff(
                         {"path": ref, "start_line": start, "end_line": end, "line_count": line_count},
                     )
                 )
+
+    if root is not None and workspace_files is None and ws_set is not None:
+        findings.extend(_symbol_findings(root.resolve(), text, ws_set))
 
     has_verify_evidence = bool(_VERIFY_CMD_RE.search(text))
     if has_verify_evidence:
