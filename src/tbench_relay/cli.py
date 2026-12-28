@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
+from .audit import audit_transcript, render_audit_terminal
 from .contracts import (
     CONTRACT_SCHEMA_VERSION,
     check_contract_static,
@@ -159,6 +160,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         extra_dir=Path(args.dir) if args.dir else None,
         static_only=bool(args.static),
         sandbox=args.sandbox,
+        max_crucible_jaccard=args.max_crucible_jaccard,
     )
     if args.format == "json":
         _emit_output(json.dumps(report, indent=2), args.out)
@@ -172,7 +174,16 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             lines.append(f"  [{tag}] {r['slug']}")
             for pname, pval in r["phases"].items():
                 pmark = "ok" if pval["passed"] else "FAIL"
-                lines.append(f"         - {pname:<24} {pmark}")
+                extra = ""
+                if pname == "crucible_valid" and pval.get("cases"):
+                    jvals = [
+                        f"{c['case']}:{c['oracle_token_jaccard']:.2f}"
+                        for c in pval["cases"]
+                        if "oracle_token_jaccard" in c
+                    ]
+                    if jvals:
+                        extra = f" (jaccard={', '.join(jvals)})"
+                lines.append(f"         - {pname:<24} {pmark}{extra}")
         _emit_output("\n".join(lines) + "\n", args.out)
     return 0 if report["all_passed"] else 1
 
@@ -193,6 +204,7 @@ def _cmd_eval(args: argparse.Namespace) -> int:
         base_url=args.base_url,
         max_budget_usd=args.max_budget_usd,
         skip_preflight=bool(args.skip_preflight),
+        stage_timeout_sec=args.stage_timeout,
     )
     if args.out or args.format == "json":
         _emit_output(json.dumps(report, indent=2), args.out)
@@ -357,6 +369,20 @@ def _cmd_contract(args: argparse.Namespace) -> int:
     return 0 if res["passed"] else 1
 
 
+def _cmd_audit(args: argparse.Namespace) -> int:
+    res = audit_transcript(
+        Path(args.path),
+        container=args.container,
+        protected_globs=tuple(args.protected_glob) if args.protected_glob else ("config/suite_spec.json",),
+        forbidden_patterns=tuple(args.forbid or ()),
+    )
+    if args.format == "json":
+        _emit_output(json.dumps(res, indent=2) + "\n", args.out)
+    else:
+        _emit_output(render_audit_terminal(res), args.out)
+    return 0 if res["clean_room"] else 1
+
+
 def _cmd_verify_submission(args: argparse.Namespace) -> int:
     res = verify_submission_file(Path(args.path))
     if args.format == "json":
@@ -425,6 +451,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ve.add_argument("--dir", help="Optional local suites directory.")
     p_ve.add_argument("--static", action="store_true", help="Run static manifest/structure checks only.")
     p_ve.add_argument("--sandbox", choices=["local", "docker"], default="local")
+    p_ve.add_argument("--max-crucible-jaccard", type=float, default=None, help="Fail Crucible valid if oracle token Jaccard exceeds threshold.")
     p_ve.add_argument("--format", choices=["terminal", "json"], default="terminal")
     p_ve.add_argument("--out", help="Optional output file path.")
     p_ve.set_defaults(func=_cmd_verify)
@@ -442,6 +469,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ev.add_argument("--api-base-url", default=DEFAULT_OPENROUTER_CHAT_URL)
     p_ev.add_argument("--max-budget-usd", type=float, default=None, help="Hard cumulative spending cap for live API runs.")
     p_ev.add_argument("--skip-preflight", action="store_true", help="Skip live OpenRouter /api/v1/models preflight check.")
+    p_ev.add_argument("--stage-timeout", type=float, default=300.0, help="Per-stage wall-clock timeout in seconds (e.g. 3600 for 1-hour legs).")
     p_ev.add_argument("--format", choices=["terminal", "json"], default="terminal")
     p_ev.add_argument("--out", help="Write evaluation JSON artifact.")
     p_ev.set_defaults(func=_cmd_eval)
@@ -514,6 +542,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_cv.add_argument("--format", choices=["terminal", "json"], default="terminal")
     p_cv.add_argument("--out", help="Optional output file path.")
     p_cv.set_defaults(func=_cmd_contract)
+
+    p_au = sub.add_parser("audit", help="Audit a JSONL agent transcript for clean-room evaluation violations.")
+    p_au.add_argument("path", help="Path to JSONL agent transcript.")
+    p_au.add_argument("--container", help="Expected isolated container name for shell commands.")
+    p_au.add_argument("--protected-glob", action="append", help="Protected workspace glob (repeatable; defaults to config/suite_spec.json).")
+    p_au.add_argument("--forbid", action="append", help="Additional forbidden regex pattern (repeatable).")
+    p_au.add_argument("--format", choices=["terminal", "json"], default="terminal")
+    p_au.add_argument("--out", help="Optional output file path.")
+    p_au.set_defaults(func=_cmd_audit)
 
     return parser
 

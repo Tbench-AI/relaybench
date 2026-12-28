@@ -32,4 +32,13 @@ Generate a passing starter suite in one command:
 ```bash
 relaybench new-task my-relay-suite --stages 3
 relaybench verify --suite ./my-relay-suite
+# Enforce strict Crucible oracle-independence (token Jaccard <= 0.35):
+relaybench verify --suite ./my-relay-suite --max-crucible-jaccard 0.35
+```
+
+For long-horizon multi-leg evaluations with fresh context resets (`3600s` per shift) and clean-room JSONL transcript auditing:
+
+```bash
+relaybench eval --suite ./my-relay-suite --driver cli --cli-template "..." --stage-timeout 3600 --sandbox docker --out run.json
+relaybench audit agent_transcript.jsonl --container my-eval-container --protected-glob config/suite_spec.json
 ```

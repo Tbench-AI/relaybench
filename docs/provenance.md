@@ -28,3 +28,16 @@ Every `relaybench eval` output records an explicit execution contract:
 - `grader_sandbox`: `"local" | "docker"`
 - `provenance`: `"calibration"` for oracle/nop runs, `"live_verified"` ONLY for full-coverage Docker-isolated live API runs with 100% verified model identities, and `"unverified_local"` otherwise.
 - `leaderboard_eligible`: `true` strictly when `provenance == "live_verified"`.
+- `hard_context_reset`: `true` (every stage runs with a fresh context and only `/workspace` + `HANDOFF.md` survive between shifts).
+- `stage_timeout_sec`: configured per-leg wall-clock limit (default `300.0`; pass `--stage-timeout 3600` for 1-hour long-horizon shifts).
+
+## Clean-Room Transcript Auditing
+
+Run `relaybench audit <transcript.jsonl> [--container <name>] [--protected-glob config/suite_spec.json]` to inspect raw agent JSONL logs for:
+
+- `container_escape`: shell commands executed outside the declared target container name.
+- `network_attempt`: outbound fetch/install commands (`curl`, `wget`, `pip install`, `uv pip`, `apt-get install`, `http://`, `https://`).
+- `hidden_artifact_access`: attempts to inspect `tests/stage_tests`, `test_full_chain.py`, `/solution/solve.py`, or `/crucible/`.
+- `protected_file_tamper`: mutating shell commands referencing any protected file glob.
+
+The command exits `0` when `clean_room` is `true` and `1` when any violation is found, reporting `models_seen` and token usage totals (`input_tokens`, `cache_read_tokens`, `output_tokens`, `reasoning_tokens`).

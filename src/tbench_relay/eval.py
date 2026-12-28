@@ -182,6 +182,7 @@ def run_evaluation(
     api_key: str | None = None,
     max_budget_usd: float | None = None,
     skip_preflight: bool = False,
+    stage_timeout_sec: float = 300.0,
 ) -> dict[str, Any]:
     """Run multi-trial evaluation with strict execution provenance, protected locks, and hard budget caps."""
     if driver not in {"oracle", "nop", "openrouter", "openai-compat", "cli"}:
@@ -195,6 +196,14 @@ def run_evaluation(
         raise ValueError("--base-url requires --driver openai-compat.")
     if trials < 1:
         raise ValueError("trials must be >= 1.")
+    if (
+        isinstance(stage_timeout_sec, bool)
+        or not isinstance(stage_timeout_sec, (int, float))
+        or not math.isfinite(stage_timeout_sec)
+        or float(stage_timeout_sec) <= 0.0
+    ):
+        raise ValueError(f"stage_timeout_sec must be a finite positive number, got {stage_timeout_sec!r}.")
+    eff_stage_timeout = float(stage_timeout_sec)
     if max_budget_usd is not None:
         if (
             isinstance(max_budget_usd, bool)
@@ -424,6 +433,7 @@ def run_evaluation(
                             model_id=spec.model_id,
                             instruction_path=suite_dir / st["instruction"],
                             workspace=ws,
+                            timeout_sec=eff_stage_timeout,
                         )
                         if not ok:
                             stage_ok = False
@@ -478,6 +488,7 @@ def run_evaluation(
                             "status": STATUS_INVALID_RESULT,
                         }
                         ho_score = 0
+                        ho_bytes = 0
                     else:
                         grade = grade_cumulative_workspace(
                             suite_dir,
@@ -498,6 +509,7 @@ def run_evaluation(
                             all_stages_executed_ok = False
                         try:
                             ho_text = _safe_read_handoff(ws, meta["handoff_path"])
+                            ho_bytes = len(ho_text.encode("utf-8")) if ho_text is not None else 0
                             ho_score = (
                                 audit_handoff(ho_text, root=ws, max_bytes=meta["handoff_max_bytes"])["score"]
                                 if ho_text is not None
@@ -505,6 +517,7 @@ def run_evaluation(
                             )
                         except ValueError:
                             ho_score = 0
+                            ho_bytes = 0
                             stage_protected_ok = False
                             trial_protected_ok = False
                             trial_ws_tainted = True
@@ -538,6 +551,7 @@ def run_evaluation(
                             "passed_tests": grade["passed_tests"] if (stage_ok and stage_protected_ok) else 0,
                             "total_tests": grade["total_tests"],
                             "handoff_doc_score": ho_score,
+                            "handoff_bytes": ho_bytes,
                             "cost_usd": round(numeric_leg_cost, 6),
                             "cost_source": leg_cost_source,
                             "accounting_complete": leg_accounting_ok,
@@ -669,6 +683,8 @@ def run_evaluation(
         "worker_sandbox": observed_worker_sandbox,
         "grader_sandbox": sandbox,
         "topology_actual": "sequential",
+        "hard_context_reset": True,
+        "stage_timeout_sec": eff_stage_timeout,
         "all_packaged_suites": all_packaged_suites,
         "all_stages_executed_ok": all_stages_executed_ok,
         "all_protected_files_intact": all_protected_files_intact,

@@ -12,6 +12,7 @@ from __future__ import annotations
 import ast
 import fnmatch
 import hashlib
+import io
 import json
 import os
 import secrets
@@ -20,6 +21,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import tokenize
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -834,6 +836,39 @@ def grade_cumulative_workspace(
     }
 
 
+def _python_token_set(path: Path) -> set[tuple[int, str]]:
+    """Extract normalized Python lexical tokens for Crucible oracle-independence checks."""
+    out: set[tuple[int, str]] = set()
+    try:
+        src = path.read_text(encoding="utf-8", errors="replace")
+        for tok in tokenize.generate_tokens(io.StringIO(src).readline):
+            if tok.type in (tokenize.NAME, tokenize.OP, tokenize.NUMBER, tokenize.STRING):
+                out.add((tok.type, tok.string))
+    except (OSError, tokenize.TokenError, IndentationError):
+        return out
+    return out
+
+
+def compute_oracle_token_jaccard(
+    suite_dir: Path,
+    meta: Mapping[str, Any],
+    candidate_solve: Path,
+) -> float:
+    """Compute Jaccard token overlap between combined stage oracle scripts and a Crucible solution."""
+    oracle_tokens: set[tuple[int, str]] = set()
+    for st in meta.get("stages") or ():
+        sol_rel = st.get("solution")
+        if sol_rel:
+            sol_path = suite_dir / str(sol_rel)
+            if sol_path.is_file():
+                oracle_tokens |= _python_token_set(sol_path)
+    cand_tokens = _python_token_set(candidate_solve)
+    union = oracle_tokens | cand_tokens
+    if not union:
+        return 0.0
+    return len(oracle_tokens & cand_tokens) / float(len(union))
+
+
 def verify_suite(
     meta: dict[str, Any],
     *,
@@ -841,6 +876,7 @@ def verify_suite(
     sandbox: str = "local",
     worker_image: str = "tbench-relay-worker:0.2",
     grader_image: str = "tbench-relay-grader:0.2",
+    max_crucible_jaccard: float | None = None,
 ) -> dict[str, Any]:
     """Execute static + runtime 9-phase verification on one RelayBench suite."""
     validate_suite_manifest(meta)
@@ -1109,16 +1145,33 @@ def verify_suite(
                     )
                     continue
                 cg = grade_cumulative_workspace(suite_dir, meta, ws_c, sandbox=sandbox, grader_image=grader_image)
-                valid_results.append(
-                    {
-                        "case": case_dir.name,
-                        "solve_ok": ok,
-                        "harness_ok": bool(cg["harness_ok"]),
-                        "status": cg["status"],
-                        "passed": ok and bool(cg["harness_ok"]) and bool(cg["all_passed"]) and cg["score"] == 1.0,
-                        "score": cg["score"],
-                    }
+                jaccard = round(compute_oracle_token_jaccard(suite_dir, meta, sol), 4)
+                eff_max_jaccard = (
+                    max_crucible_jaccard
+                    if max_crucible_jaccard is not None
+                    else meta.get("max_crucible_jaccard")
                 )
+                case_entry: dict[str, Any] = {
+                    "case": case_dir.name,
+                    "solve_ok": ok,
+                    "harness_ok": bool(cg["harness_ok"]),
+                    "status": cg["status"],
+                    "score": cg["score"],
+                    "oracle_token_jaccard": jaccard,
+                }
+                independence_ok = True
+                if eff_max_jaccard is not None:
+                    independence_ok = jaccard <= float(eff_max_jaccard)
+                    case_entry["max_crucible_jaccard"] = float(eff_max_jaccard)
+                    case_entry["independence_ok"] = independence_ok
+                case_entry["passed"] = (
+                    ok
+                    and bool(cg["harness_ok"])
+                    and bool(cg["all_passed"])
+                    and cg["score"] == 1.0
+                    and independence_ok
+                )
+                valid_results.append(case_entry)
 
         invalid_results: list[dict[str, Any]] = []
         invalid_dir = suite_dir / "crucible" / "invalid"
@@ -1185,10 +1238,19 @@ def verify_suites(
     extra_dir: Path | None = None,
     static_only: bool = False,
     sandbox: str = "local",
+    max_crucible_jaccard: float | None = None,
 ) -> dict[str, Any]:
     """Verify one or more RelayBench suites. Fails explicitly on zero selected suites."""
     selected = select_suites(suite_selectors, extra_dir=extra_dir)
-    results = [verify_suite(m, static_only=static_only, sandbox=sandbox) for m in selected]
+    results = [
+        verify_suite(
+            m,
+            static_only=static_only,
+            sandbox=sandbox,
+            max_crucible_jaccard=max_crucible_jaccard,
+        )
+        for m in selected
+    ]
     passed = sum(1 for r in results if r["passed"])
     return {
         "total_suites": len(results),

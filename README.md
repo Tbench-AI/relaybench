@@ -97,8 +97,9 @@ relaybench verify --suite ledger-settlement-relay --sandbox docker
 | `relaybench handoff init [HANDOFF.md]` | Write a structured shift handoff template |
 | `relaybench handoff lint HANDOFF.md --root .` | Lint byte cap, real file grounding, contradictions, smuggling, and sleeper injections |
 | `relaybench handoff score HANDOFF.md --root . --explain` | Static `0–100` document quality score with per-criterion checklist |
-| `relaybench verify --all [--static] [--sandbox docker]` | Run full 9-phase verification with structured unittest collection |
-| `relaybench eval --suite <slug> --driver oracle\|nop\|openrouter\|openai-compat\|cli --trials 3 --out run.json` (pass `--cli-template "..."` when `--driver cli`) | Run multi-trial evaluation with explicit provenance and identity contract |
+| `relaybench verify --all [--static] [--sandbox docker] [--max-crucible-jaccard 0.35]` | Run full 9-phase verification with structured unittest collection and Crucible oracle-independence Jaccard checks |
+| `relaybench eval --suite <slug> --driver oracle\|nop\|openrouter\|openai-compat\|cli --trials 3 --stage-timeout 3600 --out run.json` (pass `--cli-template "..."` when `--driver cli`) | Run multi-trial hard-context-reset evaluation with per-leg `handoff_bytes` telemetry and explicit provenance |
+| `relaybench audit <transcript.jsonl> [--container <name>] [--protected-glob config/suite_spec.json]` | Audit JSONL agent transcripts for container escapes, network egress, hidden-artifact peeks, and protected-file tampering |
 | `relaybench route --suite <slug> --budget-usd 0.50 [--open-weights]` | Compute strictly binding C-A-F per-stage model routing plan |
 | `relaybench magrpo-export --input run.json --out rollouts.jsonl` | Export true newline-delimited JSONL group-relative advantage trajectories |
 | `relaybench new-task my-relay --stages 3` | Scaffold a runnable multi-stage suite that passes `relaybench verify` out of the box |
@@ -151,7 +152,16 @@ jobs:
 - **Honest execution provenance & trust boundary:** Calibration (`oracle`/`nop`), partial coverage, or local runs are explicitly labeled and marked `leaderboard_eligible: false`. `relaybench verify-submission` checks schema, leak hygiene, metric recomputation, and the SHA-256 content digest only; official verified leaderboard entries require maintainer execution in `.github/workflows/official-eval.yml` (`OPENROUTER_API_KEY` + live catalog preflight + `--network none` Docker grading).
 - **Static score != empirical retention:** `relaybench handoff score` audits document quality statically; measuring actual downstream transfer requires paired trials via `relaybench eval`.
 - **Strictly binding compute budgets:** `relaybench route --budget-usd X` never silently clamps to a hidden minimum floor; infeasible budgets exit non-zero and report the exact minimum cost.
+- **Clean-room long-horizon protocol:** `relaybench eval --stage-timeout 3600` supports 1-hour hard-context-reset shifts with per-leg `handoff_bytes` telemetry, `relaybench audit` verifies raw JSONL transcripts stay inside the target container without network egress or hidden-artifact peeks, and `relaybench verify --max-crucible-jaccard 0.35` reports and optionally gates Crucible-vs-oracle lexical independence.
 - **Documentation:** See [docs/task-format.md](docs/task-format.md), [docs/scoring.md](docs/scoring.md), and [docs/provenance.md](docs/provenance.md).
+
+## Recent Community Additions
+
+Thanks to recent merged PRs:
+
+- **SQLite dual-write migration fixture (#22)** and **saved-card checkout handoff fixture (#24)** under `examples/`.
+- **Local OpenAI-compatible inference driver (#23)** with exact `/v1/models` catalog checks.
+- **Offline HTML report charts (#25)** plotting cost vs Pass@1 and full-score retention as inline SVG.
 
 ## Where We Need Help (Contributors Welcome)
 
