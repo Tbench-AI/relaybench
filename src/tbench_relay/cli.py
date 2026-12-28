@@ -68,6 +68,32 @@ def _render_handoff_terminal(path_label: str, result: dict[str, Any], *, explain
     return "\n".join(lines) + "\n"
 
 
+def _render_handoff_markdown(heading_label: str, result: dict[str, Any]) -> str:
+    md = [f"### `{heading_label}` Quality Report: **{result['score']}/100**", ""]
+    for chk in result.get("checks") or []:
+        md.append(f"- {'[x]' if chk['ok'] else '[ ]'} {chk['label']}")
+    if result.get("findings"):
+        md.append("")
+        for f in result["findings"]:
+            md.append(f"- **{f['severity']} `{f['rule_id']}`**: {f['message']}")
+    md.append(f"\n> {result['note']}")
+    return "\n".join(md) + "\n"
+
+
+def _render_contract_check_terminal(spec: Any, res: dict[str, Any], *, path_label: str | None = None) -> str:
+    tag = "PASS" if res["ok"] else "FAIL"
+    prefix = f" ({path_label})" if path_label else ""
+    lines = [
+        f"RELAYBENCH   Contract `{spec.name}`{prefix} ({spec.sender} -> {spec.receiver}): {tag} [engine={res['engine']}]",
+    ]
+    for f in res.get("failures") or []:
+        lines.append(f"  error[{f['code']}]: {f['message']}")
+        if "counterexample" in f:
+            ce = ", ".join(f"{k}={v}" for k, v in f["counterexample"].items())
+            lines.append(f"    counterexample: {ce}")
+    return "\n".join(lines) + "\n"
+
+
 def _cmd_suites(args: argparse.Namespace) -> int:
     suites = discover_suites(extra_dir=Path(args.dir) if args.dir else None)
     if args.format == "json":
@@ -113,49 +139,60 @@ def _cmd_handoff(args: argparse.Namespace) -> int:
         sys.stdout.write(f"RELAYBENCH   Initialized {target}\n")
         return 0
 
-    src = str(args.path)
-    if src == "demo:handoff":
-        text = load_demo_handoff()
-        label = "demo:handoff"
-    else:
-        p = Path(src)
-        text = p.read_text(encoding="utf-8") if p.is_file() else None
-        label = p.name
+    raw_paths = args.path if isinstance(args.path, list) else [args.path]
+    if not raw_paths:
+        raw_paths = ["HANDOFF.md"]
 
     root = Path(args.root) if args.root else None
-    result = audit_handoff(text, root=root, max_bytes=args.max_bytes)
-
-    if args.format == "json":
-        _emit_output(json.dumps(result, indent=2), args.out)
-    elif args.format == "markdown":
-        md = [f"### `HANDOFF.md` Quality Report: **{result['score']}/100**", ""]
-        for chk in result.get("checks") or []:
-            md.append(f"- {'[x]' if chk['ok'] else '[ ]'} {chk['label']}")
-        if result.get("findings"):
-            md.append("")
-            for f in result["findings"]:
-                md.append(f"- **{f['severity']} `{f['rule_id']}`**: {f['message']}")
-        md.append(f"\n> {result['note']}")
-        _emit_output("\n".join(md) + "\n", args.out)
-    else:
-        _emit_output(
-            _render_handoff_terminal(
-                label, result, explain=bool(getattr(args, "explain", False) or args.handoff_cmd == "lint")
-            ),
-            args.out,
-        )
-
     min_score = getattr(args, "min_score", 0)
-    exit_code = 0 if handoff_gate_passed(result, min_score) else 1
-    if getattr(args, "comment_pr", False):
-        _comment_on_pr(
-            result,
-            label=label,
-            min_score=min_score,
-            contracts=getattr(args, "contract", None) or [],
-            grounding_verified=root is not None,
-        )
-    return exit_code
+    explain = bool(getattr(args, "explain", False) or args.handoff_cmd == "lint")
+
+    entries: list[tuple[str, str, dict[str, Any]]] = []
+    for raw in raw_paths:
+        src = str(raw)
+        if src == "demo:handoff":
+            text = load_demo_handoff()
+            label = "demo:handoff"
+        else:
+            p = Path(src)
+            text = p.read_text(encoding="utf-8") if p.is_file() else None
+            label = p.name if len(raw_paths) == 1 else src
+        result = audit_handoff(text, root=root, max_bytes=args.max_bytes)
+        entries.append((src, label, result))
+
+    all_passed = all(handoff_gate_passed(res, min_score) for _, _, res in entries)
+
+    if len(entries) == 1:
+        _, label, result = entries[0]
+        if args.format == "json":
+            _emit_output(json.dumps(result, indent=2), args.out)
+        elif args.format == "markdown":
+            _emit_output(_render_handoff_markdown("HANDOFF.md", result), args.out)
+        else:
+            _emit_output(_render_handoff_terminal(label, result, explain=explain), args.out)
+        if getattr(args, "comment_pr", False):
+            _comment_on_pr(
+                result,
+                label=label,
+                min_score=min_score,
+                contracts=getattr(args, "contract", None) or [],
+                grounding_verified=root is not None,
+            )
+    else:
+        if args.format == "json":
+            payload = {
+                "passed": all_passed,
+                "results": [{"path": src, **res} for src, _, res in entries],
+            }
+            _emit_output(json.dumps(payload, indent=2), args.out)
+        elif args.format == "markdown":
+            blocks = [_render_handoff_markdown(label, result).rstrip("\n") for _, label, result in entries]
+            _emit_output("\n\n".join(blocks) + "\n", args.out)
+        else:
+            blocks = [_render_handoff_terminal(label, result, explain=explain).rstrip("\n") for _, label, result in entries]
+            _emit_output("\n\n".join(blocks) + "\n", args.out)
+
+    return 0 if all_passed else 1
 
 
 def _comment_on_pr(
@@ -344,33 +381,79 @@ def _cmd_submit_pack(args: argparse.Namespace) -> int:
 
 
 def _cmd_contract(args: argparse.Namespace) -> int:
-    spec = parse_contract_file(Path(args.path))
     if args.contract_cmd == "check":
-        res = check_contract_static(spec, engine=args.engine)
-        payload = {
-            "schema": CONTRACT_SCHEMA_VERSION,
-            "handoff": spec.name,
-            "from": spec.sender,
-            "to": spec.receiver,
-            "status": "PASS" if res["ok"] else "FAIL",
-            "passed": res["ok"],
-            "static": res,
-        }
-        if args.format == "json":
-            _emit_output(json.dumps(payload, indent=2) + "\n", args.out)
-        else:
-            tag = "PASS" if res["ok"] else "FAIL"
-            lines = [
-                f"RELAYBENCH   Contract `{spec.name}` ({spec.sender} -> {spec.receiver}): {tag} [engine={res['engine']}]",
-            ]
-            for f in res.get("failures") or []:
-                lines.append(f"  error[{f['code']}]: {f['message']}")
-                if "counterexample" in f:
-                    ce = ", ".join(f"{k}={v}" for k, v in f["counterexample"].items())
-                    lines.append(f"    counterexample: {ce}")
-            _emit_output("\n".join(lines) + "\n", args.out)
-        return 0 if res["ok"] else 1
+        raw_paths = args.path if isinstance(args.path, list) else [args.path]
+        if len(raw_paths) == 1:
+            spec = parse_contract_file(Path(raw_paths[0]))
+            res = check_contract_static(spec, engine=args.engine)
+            payload = {
+                "schema": CONTRACT_SCHEMA_VERSION,
+                "handoff": spec.name,
+                "from": spec.sender,
+                "to": spec.receiver,
+                "status": "PASS" if res["ok"] else "FAIL",
+                "passed": res["ok"],
+                "static": res,
+            }
+            if args.format == "json":
+                _emit_output(json.dumps(payload, indent=2) + "\n", args.out)
+            else:
+                _emit_output(_render_contract_check_terminal(spec, res), args.out)
+            return 0 if res["ok"] else 1
 
+        results: list[dict[str, Any]] = []
+        blocks: list[str] = []
+        had_error = False
+        all_ok = True
+        for raw in raw_paths:
+            src = str(raw)
+            try:
+                spec = parse_contract_file(Path(src))
+                res = check_contract_static(spec, engine=args.engine)
+            except Exception as exc:
+                had_error = True
+                all_ok = False
+                results.append(
+                    {
+                        "schema": CONTRACT_SCHEMA_VERSION,
+                        "path": src,
+                        "status": "ERROR",
+                        "passed": False,
+                        "error": str(exc),
+                    }
+                )
+                blocks.append(f"RELAYBENCH   Contract `{src}`: ERROR\n  error: {exc}")
+                continue
+            ok = bool(res["ok"])
+            if not ok:
+                all_ok = False
+            results.append(
+                {
+                    "schema": CONTRACT_SCHEMA_VERSION,
+                    "path": src,
+                    "handoff": spec.name,
+                    "from": spec.sender,
+                    "to": spec.receiver,
+                    "status": "PASS" if ok else "FAIL",
+                    "passed": ok,
+                    "static": res,
+                }
+            )
+            blocks.append(_render_contract_check_terminal(spec, res, path_label=src).rstrip("\n"))
+
+        if args.format == "json":
+            summary = {
+                "schema": CONTRACT_SCHEMA_VERSION,
+                "status": "ERROR" if had_error else ("PASS" if all_ok else "FAIL"),
+                "passed": all_ok,
+                "results": results,
+            }
+            _emit_output(json.dumps(summary, indent=2) + "\n", args.out)
+        else:
+            _emit_output("\n".join(blocks) + "\n", args.out)
+        return 2 if had_error else (0 if all_ok else 1)
+
+    spec = parse_contract_file(Path(args.path))
     # contract verify
     res = verify_contract_runtime(
         spec,
@@ -467,7 +550,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     for sub_name in ("lint", "score"):
         p_hs = ho_sub.add_parser(sub_name, help=f"{sub_name.title()} a HANDOFF.md file (or demo:handoff).")
-        p_hs.add_argument("path", nargs="?", default="HANDOFF.md")
+        p_hs.add_argument("path", nargs="*", default=["HANDOFF.md"], help="Path(s) to HANDOFF.md file(s) (or demo:handoff).")
         p_hs.add_argument("--root", help="Repository root to verify backticked file paths on disk.")
         p_hs.add_argument("--max-bytes", type=int, default=DEFAULT_HANDOFF_MAX_BYTES)
         p_hs.add_argument("--min-score", type=int, default=0, help="Fail with exit 1 if score < min-score.")
@@ -566,7 +649,7 @@ def build_parser() -> argparse.ArgumentParser:
     ct_sub = p_ct.add_subparsers(dest="contract_cmd", required=True)
 
     p_cc = ct_sub.add_parser("check", help="Statically verify sender guarantees imply recipient requirements.")
-    p_cc.add_argument("path", help="Path to .relay contract file.")
+    p_cc.add_argument("path", nargs="+", help="Path(s) to .relay contract file(s).")
     p_cc.add_argument("--engine", choices=["stdlib", "z3"], default="stdlib")
     p_cc.add_argument("--format", choices=["terminal", "json"], default="terminal")
     p_cc.add_argument("--out", help="Optional output file path.")

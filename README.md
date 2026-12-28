@@ -169,6 +169,21 @@ jobs:
 
 The same reporter is available locally as `relaybench handoff score HANDOFF.md --min-score 75 --comment-pr [--contract path.relay]`. Commenting never changes the exit code: when the token is missing or lacks write access (for example on fork pull requests) the comment is skipped with a notice and the gate result stands. Contract results in the comment are report-only; use `relaybench contract check` to gate on them.
 
+## Pre-commit Hooks
+
+Add `.pre-commit-config.yaml` to lint `HANDOFF.md` and statically check `.relay` contracts before every commit:
+
+```yaml
+repos:
+  - repo: https://github.com/Tbench-AI/relaybench
+    rev: v0.2.0
+    hooks:
+      - id: relaybench-handoff-lint
+      - id: relaybench-contract-check
+```
+
+Install the hooks once with `pre-commit install`. Both hooks accept multiple staged files in one commit: `relaybench-handoff-lint` runs `relaybench handoff lint --root .` against matched `HANDOFF.md` files, and `relaybench-contract-check` runs `relaybench contract check` against matched `*.relay` contract files.
+
 ---
 
 ## Design Guarantees & Limitations
