@@ -21,6 +21,7 @@ from .eval import run_evaluation
 from .handoff import DEFAULT_HANDOFF_MAX_BYTES, HANDOFF_TEMPLATE, audit_handoff
 from .magrpo import export_magrpo_jsonl
 from .models import MODEL_REGISTRY
+from .pr_comment import check_contracts, handoff_gate_passed, post_or_update_pr_comment, render_pr_comment
 from .providers.openrouter import DEFAULT_OPENROUTER_CHAT_URL
 from .report import (
     build_comparison,
@@ -145,9 +146,39 @@ def _cmd_handoff(args: argparse.Namespace) -> int:
         )
 
     min_score = getattr(args, "min_score", 0)
-    if not result["passed"] or result["score"] < min_score:
-        return 1
-    return 0
+    exit_code = 0 if handoff_gate_passed(result, min_score) else 1
+    if getattr(args, "comment_pr", False):
+        _comment_on_pr(
+            result,
+            label=label,
+            min_score=min_score,
+            contracts=getattr(args, "contract", None) or [],
+            grounding_verified=root is not None,
+        )
+    return exit_code
+
+
+def _comment_on_pr(
+    result: dict[str, Any],
+    *,
+    label: str,
+    min_score: int,
+    contracts: Sequence[str],
+    grounding_verified: bool,
+) -> None:
+    try:
+        body = render_pr_comment(
+            result,
+            handoff_path=label,
+            min_score=min_score,
+            contract_results=check_contracts(contracts) if contracts else None,
+            grounding_verified=grounding_verified,
+        )
+        outcome = post_or_update_pr_comment(body)
+        if outcome.get("posted"):
+            sys.stderr.write(f"notice: PR comment {outcome['status']}.\n")
+    except Exception as exc:
+        sys.stderr.write(f"notice: PR comment skipped ({type(exc).__name__}).\n")
 
 
 def _cmd_verify(args: argparse.Namespace) -> int:
@@ -443,6 +474,16 @@ def build_parser() -> argparse.ArgumentParser:
         p_hs.add_argument("--explain", action="store_true")
         p_hs.add_argument("--format", choices=["terminal", "json", "markdown"], default="terminal")
         p_hs.add_argument("--out", help="Optional output file path.")
+        p_hs.add_argument(
+            "--comment-pr",
+            action="store_true",
+            help="Post or update a sticky pull-request comment (needs GITHUB_TOKEN with pull-requests: write; never changes the exit code).",
+        )
+        p_hs.add_argument(
+            "--contract",
+            action="append",
+            help="Path to a .relay contract to statically check and summarize in the PR comment (repeatable; report-only).",
+        )
         p_hs.set_defaults(func=_cmd_handoff)
 
     p_ve = sub.add_parser("verify", help="Run 9-phase deterministic verification on suites.")

@@ -144,6 +144,27 @@ jobs:
           min-score: "75"
 ```
 
+To show the result on the pull request itself, set `post-comment: "true"` and grant the job `pull-requests: write`. The action then keeps one sticky comment up to date with the `0-100` score, file-path grounding, stale line-range warnings, and (with `contract:`) the `.relay` contract status:
+
+```yaml
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  handoff:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Tbench-AI/relaybench@v0.2
+        with:
+          min-score: "75"
+          post-comment: "true"
+          contract: examples/worker-reviewer.relay
+```
+
+The same reporter is available locally as `relaybench handoff score HANDOFF.md --min-score 75 --comment-pr [--contract path.relay]`. Commenting never changes the exit code: when the token is missing or lacks write access (for example on fork pull requests) the comment is skipped with a notice and the gate result stands. Contract results in the comment are report-only; use `relaybench contract check` to gate on them.
+
 ---
 
 ## Design Guarantees & Limitations
