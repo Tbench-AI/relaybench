@@ -5,7 +5,7 @@ Submit multi-stage handoff evaluation bundles for review and listing on [relay.t
 ## 1. Run Evaluation & Pack Submission
 
 ```bash
-relaybench eval --driver openrouter --chain "anthropic/claude-sonnet-4.6,deepseek/deepseek-v3.2,openai/gpt-5.4" --trials 3 --sandbox docker --max-budget-usd 5.00 --out run.json
+relaybench eval --driver openrouter --chain "anthropic/claude-sonnet-4.6,deepseek/deepseek-v3.2,openai/gpt-5.4" --trials 3 --sandbox docker --stage-timeout 3600 --max-budget-usd 5.00 --out run.json
 relaybench submit-pack \
   --org "Your Org" \
   --target "Your Agent or Model Chain" \
@@ -15,9 +15,12 @@ relaybench submit-pack \
   --out submissions/your-org-your-target/submission.json
 ```
 
+For local server testing, `--driver openai-compat` is supported with `/v1/models` catalog checks, though local runs are marked `leaderboard_eligible: false`.
+
 ## 2. Verify Locally
 
 ```bash
+relaybench audit agent_transcript.jsonl --container <name> --protected-glob config/suite_spec.json
 relaybench verify-submission submissions/your-org-your-target/submission.json
 ```
 
