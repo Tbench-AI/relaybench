@@ -270,7 +270,7 @@ def _cmd_report(args: argparse.Namespace) -> int:
     if args.format == "json":
         text = json.dumps(comp, indent=2)
     elif args.format == "html":
-        text = render_comparison_html(comp)
+        text = render_comparison_html(comp, candidate=cand, baseline=base)
     else:
         text = render_comparison_markdown(comp)
     _emit_output(text, args.out)
