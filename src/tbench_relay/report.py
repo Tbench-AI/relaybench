@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import html
 import json
+import math
 from collections.abc import Mapping
 from importlib import resources
 from pathlib import Path
 from typing import Any
+
+from .metrics import is_clean_pass
 
 
 def load_run_source(source: str | Path) -> tuple[dict[str, Any], str]:
@@ -99,7 +102,128 @@ def render_comparison_markdown(comp: Mapping[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def render_comparison_html(comp: Mapping[str, Any]) -> str:
+def _chart_data(run: Mapping[str, Any]) -> dict[str, Any]:
+    """Use all trials for cost and final Pass@1. Keep a fixed cohort for leg retention."""
+    tasks = run.get("tasks") or []
+    if not tasks or any(not task.get("trials") for task in tasks):
+        return {}
+    trials = [r for t in tasks for r in t["trials"]]
+    costs = [r.get("cost_usd") for r in trials]
+    # Local drivers can write a numeric zero even when billing is untracked.
+    execution = run.get("execution") or {}
+    known_cost = execution.get("accounting_complete") is not False and all(
+        type(c) in (float, int) and math.isfinite(c) and c >= 0 for c in costs
+    )
+    n = len(trials)
+    if (run.get("overall") or {}).get("n_trials", n) != n or execution.get("trials_executed", n) != n:
+        return {}
+    depths = {len(r.get("legs") or []) for r in trials}
+    depth = next(iter(depths)) if len(depths) == 1 else 0
+    retained = [0] * depth
+    if depth:
+        for trial in trials:
+            for i, leg in enumerate(trial["legs"]):
+                if not isinstance(leg, Mapping) or not is_clean_pass(
+                    {"final_score": leg.get("score"), "legs": [leg]}
+                ):
+                    break
+                retained[i] += 1
+    return {
+        "mix": sorted((t["slug"], len(t["trials"])) for t in tasks),
+        "point": (sum(costs) / n, sum(map(is_clean_pass, trials)) / n) if known_cost else None,
+        "retained": retained,
+        "n": n,
+    }
+
+
+def _frontier(points: list[tuple[float, float]]) -> list[int]:
+    return [
+        i
+        for i, (cost, rate) in enumerate(points)
+        if not any(c <= cost and p >= rate and (c < cost or p > rate) for c, p in points)
+    ]
+
+
+def _charts(candidate: Mapping[str, Any], baseline: Mapping[str, Any] | None) -> str:
+    data = [_chart_data(candidate)]
+    if baseline is not None:
+        data.append(_chart_data(baseline))
+    if not all(data):
+        return '<p class="sub">Charts require complete trial records.</p>'
+    if len(data) == 2 and data[0]["mix"] != data[1]["mix"]:
+        return '<p class="sub">Different suite or trial counts. No pooled comparison shown.</p>'
+    colors = ["#5ce5c8", "#a3b2d0"]
+    names = ["Candidate", "Baseline"]
+
+    def mark(x: float, y: float, label: str, anchor: str = "start", fill: str = "#acbad0") -> str:
+        return f'<text x="{x:.1f}" y="{y:.1f}" fill="{fill}" font-size="12" text-anchor="{anchor}">{label}</text>'
+
+    def svg(title: str, h: int, content: list[str]) -> str:
+        return f'<svg role="img" viewBox="0 0 410 {h}" width="100%"><title>{title}</title>{"".join(content)}</svg>'
+
+    def cost_chart() -> str:
+        points = [d["point"] for d in data]
+        if any(point is None for point in points):
+            return '<p class="sub">Cost comparison unavailable because cost tracking is incomplete.</p>'
+        best = _frontier(points)
+        low, high = min(c for c, _ in points), max(c for c, _ in points)
+        pad = max((high - low) * 0.45, high * 0.025, 0.0001)
+        left, right = max(0.0, low - pad), high + pad
+
+        plot = []
+        for rate in (0, 0.25, 0.5, 0.75, 1):
+            y = 160 - 142 * rate
+            plot += [f'<path d="M46 {y}H376" stroke="#303e54"/>', mark(38, y + 4, f"{rate:.0%}", "end")]
+        for i in range(3):
+            plot.append(mark(46 + i * 165, 182, f"${left + (right - left) * i / 2:.4f}", "middle"))
+        for i, (cost, rate) in enumerate(points):
+            x, y = 46 + 330 * (cost - left) / (right - left), 160 - 142 * rate
+            if i in best:
+                plot.append(
+                    f'<circle cx="{x:.1f}" cy="{y:.1f}" r="{10 + i * 3}" stroke="{colors[i]}" fill="none"/>'
+                )
+            plot.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="{6 - i * 2}" fill="{colors[i]}"/>')
+            plot.append(mark(6, 208 + i * 19, f"{names[i]}  ·  ${cost:.4f}  ·  {rate:.1%}", fill=colors[i]))
+        cost_svg = svg("Mean cost in USD per trial and final pass rate", 236, plot)
+        return (
+            f'<div class="card"><b>Cost vs final Pass@1</b>{cost_svg}'
+            "<small>A ring marks a Pareto-efficient run. Lower mean cost and higher pass rate are better.</small></div>"
+        )
+
+    def retention_chart() -> str:
+        if not data[0]["retained"] or any(len(d["retained"]) != len(data[0]["retained"]) for d in data):
+            return '<p class="sub">Leg retention requires matching, non-empty leg counts.</p>'
+        bars = []
+        for step in range(len(data[0]["retained"])):
+            for i, d in enumerate(data):
+                count = d["retained"][step]
+                y = 12 + step * 58 + i * 18
+                if not i:
+                    bars.append(mark(4, y + 12, f"Leg {step + 1}"))
+                bars += [
+                    f'<rect x="54" y="{y}" width="262" height="10" rx="3" fill="#29364b"/>',
+                    f'<rect x="54" y="{y}" width="{262 * count / d["n"]:.2f}" height="10" rx="3" fill="{colors[i]}"/>',
+                    mark(325, y + 10, f"{count}/{d['n']}", fill=colors[i]),
+                ]
+        end = 58 * len(data[0]["retained"])
+        for i in range(len(data)):
+            bars.append(mark(6, end + 34 + i * 19, names[i], fill=colors[i]))
+        retention = svg("Trials with full scores through each leg", end + 62, bars)
+        return (
+            f'<div class="card"><b>Full-score retention</b>{retention}'
+            "<small>Each bar counts trials that passed every leg so far. "
+            "Measuring the effect of removing a leg requires separate runs.</small></div>"
+        )
+
+    return f'<div class="charts">{cost_chart()}{retention_chart()}</div>'
+
+
+def render_comparison_html(
+    comp: Mapping[str, Any],
+    *,
+    candidate: Mapping[str, Any] | None = None,
+    baseline: Mapping[str, Any] | None = None,
+) -> str:
     """Render a zero-dependency self-contained dark-mode HTML comparison report."""
     ce = comp.get("candidate_execution") or {}
     co = comp.get("candidate_overall") or {}
@@ -111,6 +235,7 @@ def render_comparison_html(comp: Mapping[str, Any]) -> str:
         d_val = r["delta_mean_pp"]
         d_cls = "pos" if (d_val is not None and d_val > 0) else ("neg" if (d_val is not None and d_val < 0) else "neu")
         d_str = f"{d_val:+.1f}pp" if d_val is not None else "-"
+        cost = "Untracked" if ce.get("accounting_complete") is False else f"${r['candidate_cost_usd']:.4f}"
         rows_html.append(
             "<tr>"
             f"<td><code>{esc(str(r['slug']))}</code></td>"
@@ -118,7 +243,7 @@ def render_comparison_html(comp: Mapping[str, Any]) -> str:
             f"<td><strong>{r['candidate_mean_score'] * 100:.1f}%</strong></td>"
             f"<td class='{d_cls}'>{d_str}</td>"
             f"<td>{r['candidate_pass_rate'] * 100:.1f}%</td>"
-            f"<td>${r['candidate_cost_usd']:.4f}</td>"
+            f"<td>{cost}</td>"
             "</tr>"
         )
 
@@ -141,6 +266,11 @@ def render_comparison_html(comp: Mapping[str, Any]) -> str:
   .card {{ background:var(--card); border:1px solid var(--border); border-radius:10px; padding:16px; }}
   .label {{ font-size:12px; color:var(--muted); text-transform:uppercase; letter-spacing:0.06em; }}
   .val {{ font-size:26px; font-weight:700; margin-top:6px; }}
+  .charts {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,350px),1fr)); gap:12px; margin:0 0 22px; }}
+  .charts svg {{ display:block; margin:12px 0; }}
+  .charts small {{ color:#acbad0; display:block; line-height:1.45; }}
+  .scroll {{ overflow-x:auto; }}
+  @media(max-width:540px) {{ body {{ padding:12px; }} }}
   table {{ width:100%; border-collapse:collapse; background:var(--card); border:1px solid var(--border); border-radius:10px; overflow:hidden; }}
   th, td {{ text-align:left; padding:12px 14px; border-bottom:1px solid var(--border); font-size:14px; }}
   th {{ color:var(--muted); font-weight:600; font-size:12px; text-transform:uppercase; }}
@@ -165,10 +295,11 @@ def render_comparison_html(comp: Mapping[str, Any]) -> str:
     <div class="card"><div class="label">Pass@1 Rate</div><div class="val">{float(co.get('pass_at_1_rate', 0.0)) * 100:.1f}%</div></div>
     <div class="card"><div class="label">Executed Trials</div><div class="val">{esc(str(ce.get('trials_executed', 0)))} / {esc(str(ce.get('trials_expected', 0)))}</div></div>
   </div>
-  <table>
+  {_charts(candidate, baseline) if candidate is not None else ""}
+  <div class="scroll"><table>
     <thead><tr><th>Suite</th><th>Baseline</th><th>Candidate</th><th>Delta</th><th>Pass@1</th><th>Mean Cost</th></tr></thead>
     <tbody>{''.join(rows_html)}</tbody>
-  </table>
+  </table></div>
 </div>
 </body>
 </html>

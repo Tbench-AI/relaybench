@@ -32,6 +32,12 @@ relaybench handoff score demo:handoff --explain
 relaybench report demo:candidate --base demo:base --format html --out diff.html
 ```
 
+Open `diff.html` offline to compare mean cost per trial with final Pass@1. A ring marks each
+run for which no other run is cheaper at the same or higher pass rate, or more reliable at
+the same cost. The second chart counts trials that kept full credit through each successive
+leg. It shows where trials lost credit. Measuring the effect of removing a leg requires
+a separate run. Incomplete cost tracking hides the cost plot.
+
 Example `relaybench handoff score` output:
 
 ```text
