@@ -136,15 +136,27 @@ def resolve_model(model_ref: str, *, allow_unregistered_provider_slug: bool = Fa
     )
 
 
+def opaque_model_spec(model: str) -> ModelSpec:
+    """Represent a harness- or server-native ID without catalog aliasing or pricing."""
+    if not model.strip():
+        raise ValueError("Expected an exact model ID.")
+    return ModelSpec(
+        model_id=model, display_name=model, lab_family="unknown", weight_class="unknown",
+        license_tier="Unknown", capability_tier="specialist", input_usd_per_1m=0,
+        output_usd_per_1m=0, pricing_known=False,
+    )
+
+
 def verify_leg_identity(
     *,
     requested_model: str,
     resolved_model: str,
     returned_model: str | None,
     driver: str,
+    exact_model_id: bool = False,
 ) -> LegModelIdentity:
     """Confirm that the provider's returned model matches the resolved canonical model."""
-    if driver == "openai-compat":
+    if driver == "openai-compat" or exact_model_id:
         return LegModelIdentity(
             requested_model, resolved_model, returned_model, driver,
             bool(returned_model and requested_model == resolved_model == returned_model),

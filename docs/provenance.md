@@ -16,6 +16,12 @@ RelayBench prohibits silent cross-version model aliasing. Every canonical model 
 
 For `openai-compat`, IDs are case-sensitive and server-defined. The requested ID must appear in the catalog and match the completion's `model` field exactly. This checks the server's claim only. It cannot attest to the weights loaded by the server. Runs remain `unverified_local` with incomplete billing information. Both `--skip-preflight` and `--max-budget-usd` are rejected.
 
+The native CLI presets use the installed Codex, Aider, OpenHands CLI, and Goose executables. Pass exact harness-native IDs with `--chain`. RelayBench compares the ID reported by the harness with the ID it passed to the harness. An absent, ambiguous, or different ID leaves `identity_verified` false. A match records the harness's claim.
+
+CLI presets run on the host with `unverified_local` provenance and are ineligible for the leaderboard. Credentials can come from the harness's own configuration or its allowlisted provider environment variables. OpenHands CLI uses `LLM_API_KEY` with an optional `LLM_BASE_URL`. Goose uses the configured provider or `GOOSE_PROVIDER`. Custom executable paths use `RELAYBENCH_<DRIVER>_BIN`, with uppercase driver names and underscores in place of hyphens. Use a native executable on Windows.
+
+Each preset leg records its exit code, timeout state, sanitized excerpts, workspace changes, and any reported accounting under `harness`. Missing usage and price fields are null. With `--out-dir`, `run_report.json` links to each leg's log and bounded workspace diff. The spending cap applies to live OpenRouter runs.
+
 ## Execution Coverage & Eligibility
 
 Every `relaybench eval` output records an explicit execution contract:
@@ -23,7 +29,7 @@ Every `relaybench eval` output records an explicit execution contract:
 - `tasks_expected` / `tasks_executed`
 - `trials_expected` / `trials_executed`
 - `coverage`: `"full"` only when every expected task and trial ran; otherwise `"partial"`.
-- `driver_actual`: `"oracle" | "nop" | "openrouter" | "openai-compat" | "cli"`
+- `driver_actual`: `"oracle" | "nop" | "openrouter" | "openai-compat" | "cli" | "codex" | "aider" | "openhands" | "goose"`
 - `worker_sandbox`: `"local" | "docker" | "host" | "openrouter_api" | "openai_compat_api"` (`host` for CLI harnesses, `openrouter_api` for remote API driver)
 - `grader_sandbox`: `"local" | "docker"`
 - `topology_actual`: `"sequential" | "swarm_worktree"`, the topology requested for the run. In `swarm_worktree` runs, `swarm_fanout_stages` counts the stages that really fanned out, and `merge_conflicts_total`, `semantic_merge_scores` and `cleanup_deterministic` are recorded next to it.

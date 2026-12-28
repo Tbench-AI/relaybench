@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from ..models import ModelSpec
+from ..models import opaque_model_spec as local_spec
 from .openrouter import (
     RETRYABLE_HTTP_STATUSES,
     OpenRouterError,
@@ -18,16 +18,6 @@ from .openrouter import (
     apply_completion,
     stage_prompts,
 )
-
-
-def local_spec(model: str) -> ModelSpec:
-    if not model.strip():
-        raise ValueError("Expected an exact model ID.")
-    return ModelSpec(
-        model_id=model, display_name=model, lab_family="unknown", weight_class="unknown",
-        license_tier="Unknown", capability_tier="specialist", input_usd_per_1m=0,
-        output_usd_per_1m=0, pricing_known=False,
-    )
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):

@@ -17,7 +17,7 @@ from .contracts import (
     parse_contract_file,
     verify_contract_runtime,
 )
-from .eval import run_evaluation
+from .eval import EVALUATION_DRIVERS, run_evaluation
 from .handoff import DEFAULT_HANDOFF_MAX_BYTES, HANDOFF_TEMPLATE, audit_handoff
 from .magrpo import export_magrpo_jsonl
 from .models import MODEL_REGISTRY
@@ -273,6 +273,7 @@ def _cmd_eval(args: argparse.Namespace) -> int:
         max_budget_usd=args.max_budget_usd,
         skip_preflight=bool(args.skip_preflight),
         stage_timeout_sec=args.stage_timeout,
+        out_dir=Path(args.out_dir) if args.out_dir else None,
     )
     if args.out or args.format == "json":
         _emit_output(json.dumps(report, indent=2), args.out)
@@ -587,8 +588,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ev = sub.add_parser("eval", help="Run honest multi-trial evaluation with provenance contract.")
     p_ev.add_argument("--suite", action="append", help="Suite slug or local folder (defaults to all).")
     p_ev.add_argument("--dir", help="Optional local suites directory.")
-    p_ev.add_argument("--driver", choices=["oracle", "nop", "openrouter", "openai-compat", "cli"], default="oracle")
-    p_ev.add_argument("--chain", help="Comma-separated canonical model IDs per stage.")
+    p_ev.add_argument("--driver", choices=EVALUATION_DRIVERS, default="oracle")
+    p_ev.add_argument("--chain", help="Comma-separated model IDs per stage. Use native IDs for CLI presets.")
     p_ev.add_argument("--trials", type=int, default=1)
     p_ev.add_argument("--sandbox", choices=["local", "docker"], default="local")
     p_ev.add_argument("--topology", choices=["sequential", "swarm_worktree"], default="sequential", help="swarm_worktree runs fan-out stages in parallel git worktrees and merges the branches (needs git).")
@@ -600,6 +601,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ev.add_argument("--stage-timeout", type=float, default=300.0, help="Per-stage wall-clock timeout in seconds (e.g. 3600 for 1-hour legs).")
     p_ev.add_argument("--format", choices=["terminal", "json"], default="terminal")
     p_ev.add_argument("--out", help="Write evaluation JSON artifact.")
+    p_ev.add_argument("--out-dir", help="Write run_report.json and any CLI stage artifacts to this directory.")
     p_ev.set_defaults(func=_cmd_eval)
 
     p_rt = sub.add_parser("route", help="Plan a strictly budget-bound C-A-F multi-stage model chain.")

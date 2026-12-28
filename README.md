@@ -103,7 +103,7 @@ relaybench verify --suite ledger-settlement-relay --sandbox docker
 | `relaybench handoff lint HANDOFF.md --root .` | Lint byte cap, real file grounding, stale `file.py::symbol` references, contradictions, smuggling, and sleeper injections |
 | `relaybench handoff score HANDOFF.md --root . --explain` | Static `0–100` document quality score with per-criterion checklist |
 | `relaybench verify --all [--static] [--sandbox docker] [--max-crucible-jaccard 0.35]` | Run full 9-phase verification with structured unittest collection and Crucible oracle-independence Jaccard checks |
-| `relaybench eval --suite <slug> --driver oracle\|nop\|openrouter\|openai-compat\|cli --trials 3 --stage-timeout 3600 [--topology swarm_worktree] --out run.json` (pass `--cli-template "..."` when `--driver cli`) | Run multi-trial hard-context-reset evaluation with per-leg `handoff_bytes` telemetry and explicit provenance |
+| `relaybench eval --suite <slug> --driver oracle\|nop\|openrouter\|openai-compat\|cli\|codex\|aider\|openhands\|goose --trials 3 --stage-timeout 3600 [--topology swarm_worktree] --out run.json` (pass `--cli-template "..."` when `--driver cli`) | Run multi-trial hard-context-reset evaluation with per-leg `handoff_bytes` telemetry and explicit provenance |
 | `relaybench audit <transcript.jsonl> [--container <name>] [--protected-glob config/suite_spec.json]` | Audit JSONL agent transcripts for container escapes, network egress, hidden-artifact peeks, and protected-file tampering |
 | `relaybench route --suite <slug> --budget-usd 0.50 [--open-weights]` | Compute strictly binding C-A-F per-stage model routing plan |
 | `relaybench magrpo-export --input run.json --out rollouts.jsonl` | Export true newline-delimited JSONL group-relative advantage trajectories |

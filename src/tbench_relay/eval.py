@@ -20,16 +20,17 @@ import tempfile
 import time
 import uuid
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
 from . import RELAY_SPEC_VERSION, RELAY_VERIFIER_VERSION
+from .drivers import CLI_HARNESSES, CliHarnessResult, run_cli_harness
 from .handoff import audit_handoff
 from .metrics import aggregate_task_trials, compute_relay_metrics, is_clean_pass, is_trial_valid
-from .models import ModelSpec, classify_specs, resolve_model, verify_leg_identity
+from .models import ModelSpec, classify_specs, opaque_model_spec, resolve_model, verify_leg_identity
 from .providers import openai_compat
 from .providers.openrouter import (
     DEFAULT_OPENROUTER_CHAT_URL,
@@ -279,6 +280,9 @@ class _DriverContext:
     api_key: str | None
     openrouter_api_key: str
     catalog: Mapping[str, dict[str, Any]]
+    harness_spec: Any = None
+    out_dir: Path | None = None
+    run_id: str = ""
 
 
 @dataclass
@@ -301,6 +305,7 @@ class _StageOutcome:
     protected_files_intact: bool = True
     budget_halted: bool = False
     infrastructure_error: bool = False
+    harness_record: dict[str, Any] | None = None
 
     def fail(self, code: str, message: str) -> None:
         self.ok = False
@@ -343,6 +348,7 @@ def _run_driver_stage(
     protected_globs: Sequence[str],
     remaining_budget_usd: float | None,
     worker_checkout: bool = False,
+    artifact_prefix: Path | None = None,
 ) -> _StageOutcome:
     """Run the configured driver once against `workspace`.
 
@@ -407,6 +413,29 @@ def _run_driver_stage(
         )
         if not ok:
             outcome.fail("CLI_ERROR", sanitize_public_error(out or "cli_stage_failed"))
+    elif ctx.harness_spec is not None:
+        result = run_cli_harness(
+            ctx.harness_spec,
+            model_id=spec.model_id,
+            instruction_path=instruction_path,
+            instruction_text=instruction_path.read_text(encoding="utf-8"),
+            workspace=workspace,
+            timeout_sec=ctx.stage_timeout_sec,
+        )
+        if artifact_prefix is not None:
+            outcome.harness_record = _harness_record(result, ctx.out_dir, artifact_prefix)
+        outcome.returned_model = result.metadata.returned_model
+        outcome.cost_usd = result.metadata.cost_usd
+        outcome.cost_complete = outcome.cost_usd is not None
+        outcome.prompt_tokens = result.metadata.input_tokens
+        outcome.completion_tokens = result.metadata.output_tokens
+        outcome.total_tokens = result.metadata.total_tokens
+        outcome.cost_source = "harness_reported" if outcome.cost_usd is not None else "cli_untracked"
+        outcome.accounting_complete = result.ok and None not in (
+            outcome.cost_usd, outcome.prompt_tokens, outcome.completion_tokens,
+        )
+        if not result.ok:
+            outcome.fail(result.error_code or "CLI_ERROR", result.error or "cli_stage_failed")
     return outcome
 
 
@@ -681,6 +710,48 @@ class _SwarmSummary:
         }
 
 
+EVALUATION_DRIVERS = ("oracle", "nop", "openrouter", "openai-compat", "cli", *CLI_HARNESSES)
+
+
+def _harness_record(
+    result: CliHarnessResult,
+    out_dir: Path | None,
+    artifact_prefix: Path,
+) -> dict[str, Any]:
+    record = {
+        "exit_code": result.exit_code,
+        "timed_out": result.timed_out,
+        "ok": result.ok,
+        "stdout_excerpt": result.stdout_excerpt,
+        "stderr_excerpt": result.stderr_excerpt,
+        "workspace_diff": asdict(result.workspace_diff) if result.workspace_diff else None,
+        "input_tokens": result.metadata.input_tokens,
+        "output_tokens": result.metadata.output_tokens,
+        "total_tokens": result.metadata.total_tokens,
+        "cost_usd": result.metadata.cost_usd,
+    }
+    if result.error_code is not None:
+        record.update(error_code=result.error_code, error=result.error)
+    if out_dir is not None:
+        log_path = artifact_prefix.with_suffix(".log")
+        (out_dir / log_path).parent.mkdir(parents=True, exist_ok=True)
+        (out_dir / log_path).write_text(
+            f"exit_code={result.exit_code} timed_out={result.timed_out} ok={result.ok}\n"
+            f"{result.error or ''}\n"
+            f"stdout:\n{result.stdout_excerpt}\nstderr:\n{result.stderr_excerpt}\n",
+            encoding="utf-8",
+        )
+        artifacts = {"log": log_path.as_posix()}
+        if result.workspace_diff is not None:
+            diff_path = artifact_prefix.with_suffix(".diff")
+            (out_dir / diff_path).write_text(
+                result.workspace_diff.unified_diff, encoding="utf-8", errors="backslashreplace", newline="",
+            )
+            artifacts["workspace_diff"] = diff_path.as_posix()
+        record["artifacts"] = artifacts
+    return record
+
+
 def run_evaluation(
     *,
     suite_selectors: Sequence[str] = (),
@@ -697,10 +768,14 @@ def run_evaluation(
     max_budget_usd: float | None = None,
     skip_preflight: bool = False,
     stage_timeout_sec: float = 300.0,
+    out_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Run multi-trial evaluation with strict execution provenance, protected locks, and hard budget caps."""
-    if driver not in {"oracle", "nop", "openrouter", "openai-compat", "cli"}:
+    if driver not in EVALUATION_DRIVERS:
         raise ValueError(f"Unsupported driver: {driver!r}")
+    harness_spec = CLI_HARNESSES.get(driver)
+    if harness_spec is not None and max_budget_usd is not None:
+        raise ValueError("--max-budget-usd requires a driver with a hard spending cap.")
     if driver == "openai-compat":
         if not base_url:
             raise ValueError("--base-url is required for openai-compat.")
@@ -760,8 +835,8 @@ def run_evaluation(
         if len(stage_models) < len(meta["stages"]):
             stage_models.extend([stage_models[-1]] * (len(meta["stages"]) - len(stage_models)))
         stage_models = stage_models[: len(meta["stages"])]
-        if driver == "openai-compat":
-            resolved_specs = [openai_compat.local_spec(m) for m in stage_models]
+        if driver == "openai-compat" or harness_spec is not None:
+            resolved_specs = [opaque_model_spec(m) for m in stage_models]
         else:
             resolved_specs = [resolve_model(m, allow_unregistered_provider_slug=True) for m in stage_models]
         suite_model_plans.append((meta, stage_models, resolved_specs))
@@ -783,6 +858,7 @@ def run_evaluation(
         )
         preflight_checked = True
 
+    run_id = f"rly-{uuid.uuid4().hex[:12]}"
     driver_ctx = _DriverContext(
         driver=driver,
         sandbox=sandbox,
@@ -794,6 +870,9 @@ def run_evaluation(
         api_key=api_key,
         openrouter_api_key=resolved_api_key,
         catalog=catalog_preflight,
+        harness_spec=harness_spec,
+        out_dir=out_dir,
+        run_id=run_id,
     )
     run_swarm = _SwarmSummary()
 
@@ -810,7 +889,7 @@ def run_evaluation(
     total_prompt_tokens = 0
     total_completion_tokens = 0
 
-    for meta, stage_models, resolved_specs in suite_model_plans:
+    for task_index, (meta, stage_models, resolved_specs) in enumerate(suite_model_plans, start=1):
         trial_records: list[dict[str, Any]] = []
         with tempfile.TemporaryDirectory(prefix=f"relay_eval_{meta['slug']}_") as tmp_str:
             tmp_root = Path(tmp_str)
@@ -904,6 +983,10 @@ def run_evaluation(
                                 else meta["protected_globs"]
                             ),
                             remaining_budget_usd=remaining,
+                            artifact_prefix=Path(
+                                "artifacts", run_id, f"task-{task_index}",
+                                f"trial-{trial_idx + 1}", f"stage-{st_idx + 1}",
+                            ),
                         )
 
                     stage_ok = outcome.ok
@@ -960,6 +1043,7 @@ def run_evaluation(
                         resolved_model=spec.model_id,
                         returned_model=outcome.returned_model,
                         driver=driver,
+                        exact_model_id=(harness_spec is not None),
                     )
                     if not identity.identity_verified:
                         all_identities_verified = False
@@ -1044,7 +1128,7 @@ def run_evaluation(
                             "total_tests": grade["total_tests"],
                             "handoff_doc_score": ho_score,
                             "handoff_bytes": ho_bytes,
-                            "cost_usd": round(numeric_leg_cost, 6),
+                            "cost_usd": None if harness_spec is not None and outcome.cost_usd is None else round(numeric_leg_cost, 6),
                             **({} if outcome.cost_millicents is None else {"cost_millicents": outcome.cost_millicents}),
                             "cost_source": outcome.cost_source,
                             "accounting_complete": outcome.accounting_complete,
@@ -1053,6 +1137,7 @@ def run_evaluation(
                             "total_tokens": outcome.total_tokens,
                             **_leg_duration_fields(time.monotonic() - leg_t0),
                             **({"swarm": swarm_record} if swarm_record is not None else {}),
+                            **({"harness": outcome.harness_record} if outcome.harness_record is not None else {}),
                             **({"error": stage_error, "error_code": stage_error_code} if stage_error else {}),
                         }
                     )
@@ -1128,9 +1213,9 @@ def run_evaluation(
         )
         else "partial"
     )
-    observed_worker_sandbox = "host" if driver == "cli" else ("openrouter_api" if driver == "openrouter" else sandbox)
-    if driver == "openai-compat":
-        observed_worker_sandbox = "openai_compat_api"
+    observed_worker_sandbox = {
+        "cli": "host", "openrouter": "openrouter_api", "openai-compat": "openai_compat_api",
+    }.get(driver, "host" if harness_spec is not None else sandbox)
     official_provider_endpoint = is_official_openrouter_url(api_base_url)
 
     if driver in {"oracle", "nop"}:
@@ -1164,7 +1249,6 @@ def run_evaluation(
     overall["tasks_all_trials_passed"] = tasks_all_passed
     overall["task_level_all_k_rate"] = round(tasks_all_passed / float(tasks_executed), 4) if tasks_executed else 0.0
 
-    run_id = f"rly-{uuid.uuid4().hex[:12]}"
     created_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
     execution_contract = {
@@ -1206,7 +1290,7 @@ def run_evaluation(
         json.dumps(seal_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
 
-    return {
+    report = {
         "spec_version": RELAY_SPEC_VERSION,
         "verifier_version": RELAY_VERIFIER_VERSION,
         "run_id": run_id,
@@ -1216,3 +1300,12 @@ def run_evaluation(
         "tasks": task_results,
         "receipt_sha256": receipt_sha,
     }
+    if out_dir is not None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        temp_report = out_dir / f".{run_id}.json.tmp"
+        try:
+            temp_report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+            temp_report.replace(out_dir / "run_report.json")
+        finally:
+            temp_report.unlink(missing_ok=True)
+    return report
