@@ -1,0 +1,20 @@
+class Relaybench < Formula
+  include Language::Python::Virtualenv
+
+  desc "Multi-agent coding handoff benchmark and HANDOFF.md linter"
+  homepage "https://github.com/Tbench-AI/relaybench"
+  url "$url"
+  sha256 "$sha256"
+  # Project license: LicenseRef-Apache-2.0-NC (see LICENSE in the sdist).
+
+  depends_on "python@3.12"
+
+  def install
+    virtualenv_install_with_resources
+  end
+
+  test do
+    assert_match "usage:", shell_output("#{bin}/relaybench --help")
+    assert_match "ledger-settlement-relay", shell_output("#{bin}/relaybench suites")
+  end
+end
