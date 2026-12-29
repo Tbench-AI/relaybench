@@ -283,8 +283,12 @@ def _cmd_eval(args: argparse.Namespace) -> int:
             f"RELAYBENCH   Evaluation {report['run_id']}",
             f"             Driver={ex['driver_actual']}  Sandbox={ex['worker_sandbox']}  Coverage={ex['coverage']}  Provenance={ex['provenance']}",
             f"             Mean Partial Credit={ov['mean_partial_credit'] * 100:.1f}%  Pass@1={ov['pass_at_1_rate'] * 100:.1f}%  Spend=${ex['total_spend_usd']:.4f}  Leaderboard Eligible={ex['leaderboard_eligible']}",
-            "",
         ]
+        if ex["topology_actual"] == "swarm_worktree":
+            lines.append(
+                f"             Topology=swarm_worktree  Fan-out Stages={ex['swarm_fanout_stages']}  Merge Conflicts={ex['merge_conflicts_total']}  Semantic Merge={ex['semantic_merge_scores']}  Clean Worktrees={ex['cleanup_deterministic']}"
+            )
+        lines.append("")
         for t in report["tasks"]:
             lines.append(
                 f"  {t['slug']:<38}  mean={t['mean_partial_credit'] * 100:5.1f}%  pass@1={t['pass_at_1_rate'] * 100:5.1f}%  cost=${t['mean_cost_usd']:.4f}"
@@ -587,11 +591,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_ev.add_argument("--chain", help="Comma-separated canonical model IDs per stage.")
     p_ev.add_argument("--trials", type=int, default=1)
     p_ev.add_argument("--sandbox", choices=["local", "docker"], default="local")
-    p_ev.add_argument("--topology", choices=["sequential", "swarm_worktree"], default="sequential")
-    p_ev.add_argument("--cli-template", help="Command template for --driver cli ({model}, {workspace}, {instruction}).")
+    p_ev.add_argument("--topology", choices=["sequential", "swarm_worktree"], default="sequential", help="swarm_worktree runs fan-out stages in parallel git worktrees and merges the branches (needs git).")
+    p_ev.add_argument("--cli-template", help="Command template for --driver cli ({model}, {workspace}, {instruction}). Each placeholder stays one argument; quote template paths that contain spaces.")
     p_ev.add_argument("--base-url", help="OpenAI-compatible API root, e.g. http://127.0.0.1:8000/v1")
     p_ev.add_argument("--api-base-url", default=DEFAULT_OPENROUTER_CHAT_URL)
-    p_ev.add_argument("--max-budget-usd", type=float, default=None, help="Hard cumulative spending cap for live API runs.")
+    p_ev.add_argument("--max-budget-usd", type=float, default=None, help="Hard cumulative spending cap for live API runs. Paid fan-out workers then run one at a time.")
     p_ev.add_argument("--skip-preflight", action="store_true", help="Skip live OpenRouter /api/v1/models preflight check.")
     p_ev.add_argument("--stage-timeout", type=float, default=300.0, help="Per-stage wall-clock timeout in seconds (e.g. 3600 for 1-hour legs).")
     p_ev.add_argument("--format", choices=["terminal", "json"], default="terminal")

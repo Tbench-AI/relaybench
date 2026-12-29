@@ -103,7 +103,7 @@ relaybench verify --suite ledger-settlement-relay --sandbox docker
 | `relaybench handoff lint HANDOFF.md --root .` | Lint byte cap, real file grounding, stale `file.py::symbol` references, contradictions, smuggling, and sleeper injections |
 | `relaybench handoff score HANDOFF.md --root . --explain` | Static `0–100` document quality score with per-criterion checklist |
 | `relaybench verify --all [--static] [--sandbox docker] [--max-crucible-jaccard 0.35]` | Run full 9-phase verification with structured unittest collection and Crucible oracle-independence Jaccard checks |
-| `relaybench eval --suite <slug> --driver oracle\|nop\|openrouter\|openai-compat\|cli --trials 3 --stage-timeout 3600 --out run.json` (pass `--cli-template "..."` when `--driver cli`) | Run multi-trial hard-context-reset evaluation with per-leg `handoff_bytes` telemetry and explicit provenance |
+| `relaybench eval --suite <slug> --driver oracle\|nop\|openrouter\|openai-compat\|cli --trials 3 --stage-timeout 3600 [--topology swarm_worktree] --out run.json` (pass `--cli-template "..."` when `--driver cli`) | Run multi-trial hard-context-reset evaluation with per-leg `handoff_bytes` telemetry and explicit provenance |
 | `relaybench audit <transcript.jsonl> [--container <name>] [--protected-glob config/suite_spec.json]` | Audit JSONL agent transcripts for container escapes, network egress, hidden-artifact peeks, and protected-file tampering |
 | `relaybench route --suite <slug> --budget-usd 0.50 [--open-weights]` | Compute strictly binding C-A-F per-stage model routing plan |
 | `relaybench magrpo-export --input run.json --out rollouts.jsonl` | Export true newline-delimited JSONL group-relative advantage trajectories |
@@ -115,6 +115,14 @@ relaybench verify --suite ledger-settlement-relay --sandbox docker
 | `relaybench contract verify <file.relay> --run run.json --suite <slug> --stage <id> [--pins pins.json]` | Enforce executable handoff contracts against RelayBench grader evidence and optional Redbox `verify-pins` JSON |
 
 ---
+
+## Run fan-out stages in parallel git worktrees
+
+```bash
+relaybench eval --suite antigravity-moe-swarm --driver oracle --topology swarm_worktree --out run.json
+```
+
+Stages that declare `parallel_workers >= 2` (or `kind = "swarm-fanout"`) run each worker in its own `git worktree`, on its own branch, from the same commit. Branches merge back in worker order. A text conflict is rolled back, fails the stage as `MERGE_CONFLICT` and lists the files. A clean merge is graded, so branches that merge cleanly but break the tests get a `semantic_merge_score` below `1.0`. The trial repository lives beside the workspace, so the graded tree holds no `.git`. All worktrees and worker branches are removed after every fan-out, and a leg whose cleanup or merge rollback fails is not graded. With `--max-budget-usd`, paid workers run one at a time so two requests can never pass the cap together. The command stops with an error if `git` is missing. See [docs/scoring.md](docs/scoring.md#swarm-worktree-merges).
 
 ## Evaluate a local OpenAI-compatible server
 
@@ -209,7 +217,7 @@ Thanks to recent merged PRs:
 We actively need community PRs, new language/framework suites, harness adapters, and real model evaluation runs ([browse all issues](https://github.com/Tbench-AI/relaybench/issues) · [join Discussions](https://github.com/Tbench-AI/relaybench/discussions)):
 
 - **New Public Reference Suites (`good first issue` / `benchmark`):** Go gRPC backpressure & graceful shutdown, Rust async Tokio / lock-free queue migration, TypeScript/Next.js full-stack schema pivot, PostgreSQL/SQLite WAL recovery, and Kubernetes operator reconciliation handoffs (`relaybench new-task`).
-- **Parallel Execution Topologies (`help wanted`):** Isolated git worktree parallel worker execution (`--topology swarm_worktree`), deterministic merge-conflict adjudication, and fan-out/fan-in handoff scoring.
+- **Parallel Execution Topologies (`help wanted`):** New fan-out suites for `--topology swarm_worktree` and fan-out/fan-in handoff scoring.
 - **Native Coding-Agent CLI Harness Drivers (`help wanted`):** Plug-and-play adapters for Claude Code, OpenAI Codex CLI, Aider, OpenHands, Goose, Cline, and SWE-agent.
 - **Formal Handoff Contracts & Redbox Integration:** Richer `relaybench contract check` / `contract verify` predicates (`Z3` + `redbox verify-pins` security invariants) and stale git-diff symbol/AST reference checks.
 - **Packaging, Docs & Official Leaderboard Runs:** PyPI Trusted Publisher + Homebrew tap, Windows/macOS Docker smoke fixtures, and submitting open-weight/frontier runs via `relaybench submit-pack`.

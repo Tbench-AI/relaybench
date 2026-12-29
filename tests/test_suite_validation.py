@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import os
+import stat
 import subprocess
+import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -125,3 +128,81 @@ def test_verify_suite_fails_if_intermediate_oracle_stage_or_handoff_fails(tmp_pa
     assert report["phases"]["oracle_full"]["passed"] is False
     assert report["phases"]["oracle_full"]["stages"][0]["all_passed"] is False
     assert report["phases"]["oracle_full"]["stages"][0]["status"] == STATUS_CANDIDATE_FAILURE
+
+
+class _ReparsePointStat:
+    def __init__(self, real: os.stat_result) -> None:
+        self._real = real
+        self.st_file_attributes = stat.FILE_ATTRIBUTE_REPARSE_POINT
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._real, name)
+
+
+def _mark_as_reparse_point(monkeypatch: pytest.MonkeyPatch, target: Path) -> None:
+    real_lstat = os.lstat
+
+    def lstat(path: Any, *args: Any, **kwargs: Any) -> Any:
+        result = real_lstat(path, *args, **kwargs)
+        return _ReparsePointStat(result) if Path(os.fsdecode(path)) == target else result
+
+    monkeypatch.setattr(os, "lstat", lstat)
+
+
+def _tree(tmp_path: Path) -> Path:
+    root = tmp_path / "tree"
+    (root / "pkg").mkdir(parents=True)
+    (root / "pkg" / "mod.py").write_text("x = 1\n", encoding="utf-8")
+    (root / "__pycache__" / "nested").mkdir(parents=True)
+    (root / "__pycache__" / "mod.pyc").write_bytes(b"cache")
+    return root.resolve()
+
+
+def test_directory_tree_validation_rejects_a_directory_junction(tmp_path: Path, monkeypatch) -> None:
+    root = _tree(tmp_path)
+    assert validate_directory_tree(root, ignore_cache=True)["files"] == 1
+    monkeypatch.setattr(os.path, "isjunction", lambda path: Path(path) == root / "pkg", raising=False)
+    with pytest.raises(ValueError, match="reparse-point directory: pkg"):
+        validate_directory_tree(root, ignore_cache=True)
+
+
+def test_directory_tree_validation_rejects_a_junction_inside_an_ignored_directory(
+    tmp_path: Path, monkeypatch
+) -> None:
+    root = _tree(tmp_path)
+    monkeypatch.setattr(
+        os.path, "isjunction", lambda path: Path(path) == root / "__pycache__" / "nested", raising=False
+    )
+    with pytest.raises(ValueError, match="disallowed entry in __pycache__ dir: nested"):
+        validate_directory_tree(root, ignore_cache=True)
+
+
+@pytest.mark.parametrize(
+    ("relative", "message"),
+    [
+        ("pkg", "reparse-point directory: pkg"),
+        ("pkg/mod.py", "reparse-point file: pkg/mod.py"),
+        ("__pycache__/mod.pyc", "disallowed file in __pycache__ dir: mod.pyc"),
+        ("", "root must not be a symlink or reparse point"),
+    ],
+)
+def test_directory_tree_validation_rejects_reparse_point_attributes(
+    tmp_path: Path, monkeypatch, relative: str, message: str
+) -> None:
+    root = _tree(tmp_path)
+    _mark_as_reparse_point(monkeypatch, root / relative if relative else root)
+    with pytest.raises(ValueError, match=message):
+        validate_directory_tree(root, ignore_cache=True)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="directory junctions exist only on Windows")
+def test_directory_tree_validation_rejects_a_real_windows_junction(tmp_path: Path) -> None:
+    root = _tree(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("secret\n", encoding="utf-8")
+    subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(root / "escape"), str(outside)], check=True, capture_output=True
+    )
+    with pytest.raises(ValueError, match="reparse-point directory: escape"):
+        validate_directory_tree(root, ignore_cache=True)
