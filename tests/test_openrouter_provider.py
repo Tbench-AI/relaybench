@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 
+from tbench_relay.contracts import ContractError, extract_run_facts, parse_contract, verify_contract_runtime
 from tbench_relay.eval import run_evaluation
 from tbench_relay.providers.openrouter import (
     OpenRouterError,
@@ -249,3 +250,168 @@ def test_openrouter_eval_books_rejected_spend_enforces_budget_and_router_rejects
     assert legs[0]["error_code"] == "TRUNCATED_RESPONSE"
     assert legs[0]["cost_usd"] == pytest.approx(0.02)
     assert legs[1]["error_code"] == "BUDGET_EXCEEDED"
+
+
+_MODEL = "openai/gpt-5.4"
+_CATALOG = {"data": [{"id": _MODEL, "pricing": {"prompt": "0.0000025", "completion": "0.000015"}}]}
+_SMALL_USAGE = {"prompt_tokens": 150, "completion_tokens": 50, "total_tokens": 200, "cost": 0.001}
+
+
+def _completion(usage: dict[str, Any] | None) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "model": _MODEL,
+        "choices": [
+            {
+                "finish_reason": "stop",
+                "message": {"content": "=== FILE: hello.py ===\nVALUE = 42\n=== END FILE ===\n"},
+            }
+        ],
+    }
+    if usage is not None:
+        payload["usage"] = usage
+    return payload
+
+
+def _script_openrouter(
+    monkeypatch, completion: dict[str, Any], *, rate_limited_first_usage: dict[str, Any] | None = None
+) -> None:
+    posts = {"n": 0}
+
+    def fake_urlopen(req, timeout=120.0):
+        if req.get_method() == "GET":
+            return _FakeHTTPResponse(_CATALOG)
+        posts["n"] += 1
+        if posts["n"] == 1 and rate_limited_first_usage is not None:
+            raise urllib.error.HTTPError(
+                url=req.full_url,
+                code=429,
+                msg="Too Many Requests",
+                hdrs={"Retry-After": "0"},
+                fp=io.BytesIO(
+                    json.dumps({"error": {"message": "rate limited"}, "usage": rate_limited_first_usage}).encode("utf-8")
+                ),
+            )
+        return _FakeHTTPResponse(completion)
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+
+
+def _run_stage(tmp_path: Path, **kwargs: Any) -> dict[str, Any]:
+    return run_openrouter_stage(
+        model_id=_MODEL, instruction_text="Write hello.py", workspace=tmp_path, api_key="test-key", **kwargs
+    )
+
+
+def _eval_first_leg(tmp_path: Path) -> tuple[Path, dict[str, Any], dict[str, Any]]:
+    report = run_evaluation(
+        suite_selectors=["ledger-settlement-relay"],
+        driver="openrouter",
+        chain=[_MODEL],
+        trials=1,
+        sandbox="local",
+        api_key="test-key",
+    )
+    leg = report["tasks"][0]["trials"][0]["legs"][0]
+    run_path = tmp_path / "run.json"
+    run_path.write_text(json.dumps(report), encoding="utf-8")
+    selection = {"suite": "ledger-settlement-relay", "trial": 0, "stage": leg["stage_id"]}
+    return run_path, leg, selection
+
+
+def _cap(clause: str):
+    return parse_contract(f"handoff H from A ensures {clause} to B requires {clause}")
+
+
+@pytest.mark.parametrize(
+    ("first_usage", "total_tokens", "complete"),
+    [
+        ({"total_tokens": 2000}, 2200, False),
+        ({"prompt_tokens": 1800}, None, False),
+        ({"completion_tokens": 200, "cost": 0.01}, None, False),
+        ({"prompt_tokens": 1800, "completion_tokens": 200, "cost": 0.01}, 2200, True),
+    ],
+)
+def test_retry_token_total_covers_every_billed_attempt(
+    tmp_path: Path, monkeypatch, first_usage: dict[str, Any], total_tokens: int | None, complete: bool
+) -> None:
+    _script_openrouter(monkeypatch, _completion(_SMALL_USAGE), rate_limited_first_usage=first_usage)
+    res = _run_stage(tmp_path)
+    assert res["attempts"] == 2
+    assert res["total_tokens"] == total_tokens
+    assert res["accounting_complete"] is complete
+
+
+def test_completion_without_usage_after_billed_retry_is_incomplete(tmp_path: Path, monkeypatch) -> None:
+    billed = {"prompt_tokens": 1800, "completion_tokens": 200, "cost": 0.01}
+    _script_openrouter(monkeypatch, _completion(None), rate_limited_first_usage=billed)
+    res = _run_stage(tmp_path)
+    assert res["attempts"] == 2
+    assert res["accounting_complete"] is False
+    assert res["total_tokens"] is None
+
+
+def test_eval_partial_retry_tokens_cannot_pass_a_token_cap(tmp_path: Path, monkeypatch) -> None:
+    _script_openrouter(monkeypatch, _completion(_SMALL_USAGE), rate_limited_first_usage={"total_tokens": 2000})
+    run_path, leg, selection = _eval_first_leg(tmp_path)
+    assert leg["accounting_complete"] is False
+    assert leg["total_tokens"] == 2200
+    with pytest.raises(ContractError, match="token accounting is incomplete"):
+        verify_contract_runtime(_cap("total_tokens <= 500"), run_path=run_path, **selection)
+
+
+@pytest.mark.parametrize(
+    ("provider_cost", "cost_usd", "cost_millicents"),
+    [
+        (0.0100004, 0.01, 1001),
+        (0.01, 0.01, 1000),
+        (0.07, 0.07, 7000),
+        (0.00000001, 0.0, 1),
+        (0.0, 0.0, 0),
+    ],
+)
+def test_provider_cost_is_rounded_up_to_whole_millicents(
+    tmp_path: Path, monkeypatch, provider_cost: float, cost_usd: float, cost_millicents: int
+) -> None:
+    _script_openrouter(monkeypatch, _completion({**_SMALL_USAGE, "cost": provider_cost}))
+    res = _run_stage(tmp_path)
+    assert res["cost_usd"] == cost_usd
+    assert res["cost_millicents"] == cost_millicents
+    assert type(res["cost_millicents"]) is int
+
+
+@pytest.mark.parametrize(("prompt_tokens", "cost_millicents"), [(8, 752), (1000, 1000), (1001, 1001)])
+def test_estimated_cost_is_rounded_up_from_exact_token_prices(
+    tmp_path: Path, monkeypatch, prompt_tokens: int, cost_millicents: int
+) -> None:
+    _script_openrouter(monkeypatch, _completion({"prompt_tokens": prompt_tokens, "completion_tokens": 500}))
+    res = _run_stage(
+        tmp_path, catalog_entry={"prompt_usd_per_token": 0.0000025, "completion_usd_per_token": 0.000015}
+    )
+    assert res["cost_source"] == "catalog_pricing"
+    assert res["cost_millicents"] == cost_millicents
+
+
+def test_retried_cost_rounds_up_each_billed_attempt(tmp_path: Path, monkeypatch) -> None:
+    usage = {**_SMALL_USAGE, "cost": 0.0000004}
+    _script_openrouter(monkeypatch, _completion(usage), rate_limited_first_usage=usage)
+    res = _run_stage(tmp_path)
+    assert res["cost_usd"] == 0.0
+    assert res["cost_millicents"] == 2
+    assert res["accounting_complete"] is True
+
+
+def test_eval_cost_rounding_cannot_pass_an_exceeded_cost_cap(tmp_path: Path, monkeypatch) -> None:
+    _script_openrouter(monkeypatch, _completion({"prompt_tokens": 500, "completion_tokens": 300, "cost": 0.0100004}))
+    run_path, leg, selection = _eval_first_leg(tmp_path)
+    assert (leg["cost_usd"], leg["cost_millicents"], leg["accounting_complete"]) == (0.01, 1001, True)
+
+    cap = _cap("cost_millicents <= 1000")
+    over = verify_contract_runtime(cap, run_path=run_path, **selection)
+    assert over["status"] == "FAIL"
+    assert over["runtime"]["facts"] == {"cost_millicents": 1001}
+    assert verify_contract_runtime(_cap("cost_millicents <= 1001"), run_path=run_path, **selection)["status"] == "PASS"
+
+    report = json.loads(run_path.read_text(encoding="utf-8"))
+    del report["tasks"][0]["trials"][0]["legs"][0]["cost_millicents"]
+    with pytest.raises(ContractError, match="unit boundary"):
+        extract_run_facts(report, referenced=("cost_millicents",), **selection)

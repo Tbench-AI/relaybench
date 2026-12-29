@@ -6,8 +6,12 @@ from pathlib import Path
 from typing import Any
 
 from .evidence import load_evidence_bundle
-from .model import CONTRACT_SCHEMA_VERSION, ContractSpec
+from .model import CONTRACT_SCHEMA_VERSION, Atom, ContractSpec
 from .static import check_contract_static
+
+
+def _format_observed(atom: Atom, facts: dict[str, bool | int]) -> str:
+    return ", ".join(f"{name}={facts[name]!r}" for name in atom.facts)
 
 
 def verify_contract_runtime(
@@ -40,7 +44,8 @@ def verify_contract_runtime(
                     "clause": atom.format_expr(),
                     "fact": atom.fact,
                     "observed": facts[atom.fact],
-                    "message": f"Sender `{spec.sender}` breached guarantee `{atom.format_expr()}` (observed {atom.fact}={facts[atom.fact]!r}).",
+                    "observed_facts": {name: facts[name] for name in atom.facts},
+                    "message": f"Sender `{spec.sender}` breached guarantee `{atom.format_expr()}` (observed {_format_observed(atom, facts)}).",
                 }
             )
 
@@ -54,7 +59,8 @@ def verify_contract_runtime(
                     "clause": atom.format_expr(),
                     "fact": atom.fact,
                     "observed": facts[atom.fact],
-                    "message": f"Recipient `{spec.receiver}` requirement `{atom.format_expr()}` was not met (observed {atom.fact}={facts[atom.fact]!r}).",
+                    "observed_facts": {name: facts[name] for name in atom.facts},
+                    "message": f"Recipient `{spec.receiver}` requirement `{atom.format_expr()}` was not met (observed {_format_observed(atom, facts)}).",
                 }
             )
 

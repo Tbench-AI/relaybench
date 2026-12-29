@@ -24,6 +24,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
+from fractions import Fraction
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -450,6 +451,18 @@ def apply_file_blocks_transactional(
     return written
 
 
+_MILLICENTS_PER_USD = 100_000
+
+
+def _exact(value: float) -> Fraction:
+    return Fraction(str(value))
+
+
+def _ceil_millicents(cost_usd: Fraction | float) -> int:
+    exact = cost_usd if isinstance(cost_usd, Fraction) else _exact(cost_usd)
+    return math.ceil(exact * _MILLICENTS_PER_USD)
+
+
 def _compute_stage_cost(
     *,
     model_id: str,
@@ -474,6 +487,7 @@ def _compute_stage_cost(
     if provider_cost is not None:
         return {
             "cost_usd": round(provider_cost, 6),
+            "cost_millicents": _ceil_millicents(provider_cost),
             "cost_source": "provider_reported",
             "accounting_complete": tokens_complete,
             "prompt_tokens": prompt_tokens,
@@ -489,8 +503,10 @@ def _compute_stage_cost(
         if p_tok is not None and c_tok is not None and tokens_complete:
             assert prompt_tokens is not None and completion_tokens is not None
             est = (prompt_tokens * p_tok) + (completion_tokens * c_tok)
+            exact_est = prompt_tokens * _exact(p_tok) + completion_tokens * _exact(c_tok)
             return {
                 "cost_usd": round(est, 6),
+                "cost_millicents": _ceil_millicents(exact_est),
                 "cost_source": "catalog_pricing",
                 "accounting_complete": True,
                 "prompt_tokens": prompt_tokens,
@@ -507,8 +523,12 @@ def _compute_stage_cost(
             (prompt_tokens / 1_000_000.0) * spec.input_usd_per_1m
             + (completion_tokens / 1_000_000.0) * spec.output_usd_per_1m
         )
+        exact_est = (
+            prompt_tokens * _exact(spec.input_usd_per_1m) + completion_tokens * _exact(spec.output_usd_per_1m)
+        ) / 1_000_000
         return {
             "cost_usd": round(est, 6),
+            "cost_millicents": _ceil_millicents(exact_est),
             "cost_source": "registry_estimate",
             "accounting_complete": True,
             "prompt_tokens": prompt_tokens,
@@ -520,6 +540,7 @@ def _compute_stage_cost(
 
     return {
         "cost_usd": None,
+        "cost_millicents": None,
         "cost_source": "unknown",
         "accounting_complete": False,
         "prompt_tokens": prompt_tokens,
@@ -535,6 +556,7 @@ def _merge_accounting(acc_list: Sequence[dict[str, Any]]) -> dict[str, Any]:
     if not acc_list:
         return {
             "cost_usd": None,
+            "cost_millicents": None,
             "cost_source": "unknown",
             "accounting_complete": False,
             "prompt_tokens": None,
@@ -550,13 +572,16 @@ def _merge_accounting(acc_list: Sequence[dict[str, Any]]) -> dict[str, Any]:
     all_complete = all(bool(a.get("accounting_complete")) for a in acc_list)
     p_toks = [a["prompt_tokens"] for a in acc_list if a.get("prompt_tokens") is not None]
     c_toks = [a["completion_tokens"] for a in acc_list if a.get("completion_tokens") is not None]
+    attempt_millicents = [a["cost_millicents"] for a in acc_list if a.get("cost_millicents") is not None]
+    attempt_totals = [a.get("total_tokens") for a in acc_list]
     return {
         "cost_usd": round(total_cost, 6) if any_cost else None,
+        "cost_millicents": sum(attempt_millicents) if attempt_millicents else None,
         "cost_source": acc_list[-1].get("cost_source", "unknown"),
         "accounting_complete": all_complete,
         "prompt_tokens": sum(p_toks) if p_toks else None,
         "completion_tokens": sum(c_toks) if c_toks else None,
-        "total_tokens": (sum(p_toks) + sum(c_toks)) if (p_toks and c_toks) else None,
+        "total_tokens": sum(attempt_totals) if None not in attempt_totals else None,
         "cached_tokens": None,
         "reasoning_tokens": None,
     }
@@ -692,7 +717,8 @@ def run_openrouter_stage(
                     error_code="MALFORMED_RESPONSE",
                     accounting=_merge_accounting(billed_attempts) if billed_attempts else None,
                 )
-            if isinstance(parsed.get("usage"), Mapping):
+            has_usage = isinstance(parsed.get("usage"), Mapping)
+            if has_usage:
                 att_acc = _compute_stage_cost(model_id=model_id, usage=parsed["usage"], catalog_entry=catalog_entry)
                 billed_attempts.append(att_acc)
                 if att_acc.get("cost_usd") is not None:
@@ -713,6 +739,8 @@ def run_openrouter_stage(
                     accounting=_merge_accounting(billed_attempts) if billed_attempts else None,
                     returned_model=str(parsed.get("model") or "").strip() or None,
                 )
+            if not has_usage:
+                billed_attempts.append(_compute_stage_cost(model_id=model_id, usage={}, catalog_entry=catalog_entry))
             data = parsed
             break
         except urllib.error.HTTPError as exc:
@@ -769,9 +797,6 @@ def run_openrouter_stage(
 
     assert data is not None
     returned_model = str(data.get("model") or "").strip() or None
-    if not billed_attempts:
-        usage = data.get("usage") if isinstance(data.get("usage"), Mapping) else {}
-        billed_attempts.append(_compute_stage_cost(model_id=model_id, usage=usage, catalog_entry=catalog_entry))
     accounting = _merge_accounting(billed_attempts)
 
     return apply_completion(data, returned_model, accounting, attempts, ws_root, protected_globs)

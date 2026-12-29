@@ -9,6 +9,7 @@ from .model import (
     ContractError,
     ContractSpec,
     IntAtom,
+    RelAtom,
 )
 from .parser import parse_contract, parse_contract_file
 from .runtime import verify_contract_runtime
@@ -22,6 +23,7 @@ __all__ = [
     "ContractError",
     "ContractSpec",
     "IntAtom",
+    "RelAtom",
     "check_contract_static",
     "extract_pins_facts",
     "extract_run_facts",

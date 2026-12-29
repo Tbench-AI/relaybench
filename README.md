@@ -99,7 +99,7 @@ relaybench verify --suite ledger-settlement-relay --sandbox docker
 | `relaybench suites` | List packaged `public_reference` and local suites |
 | `relaybench models [--open-weights]` | List canonical verified `provider/model` specs (zero cross-version aliases) |
 | `relaybench handoff init [HANDOFF.md]` | Write a structured shift handoff template |
-| `relaybench handoff lint HANDOFF.md --root .` | Lint byte cap, real file grounding, contradictions, smuggling, and sleeper injections |
+| `relaybench handoff lint HANDOFF.md --root .` | Lint byte cap, real file grounding, stale `file.py::symbol` references, contradictions, smuggling, and sleeper injections |
 | `relaybench handoff score HANDOFF.md --root . --explain` | Static `0–100` document quality score with per-criterion checklist |
 | `relaybench verify --all [--static] [--sandbox docker] [--max-crucible-jaccard 0.35]` | Run full 9-phase verification with structured unittest collection and Crucible oracle-independence Jaccard checks |
 | `relaybench eval --suite <slug> --driver oracle\|nop\|openrouter\|openai-compat\|cli --trials 3 --stage-timeout 3600 --out run.json` (pass `--cli-template "..."` when `--driver cli`) | Run multi-trial hard-context-reset evaluation with per-leg `handoff_bytes` telemetry and explicit provenance |
@@ -110,7 +110,7 @@ relaybench verify --suite ledger-settlement-relay --sandbox docker
 | `relaybench report candidate.json --base base.json --format html --out diff.html` | Render a self-contained HTML, Markdown, or JSON before/after comparison report |
 | `relaybench submit-pack --org <org> --target <name> --input run.json --out submission.json` | Pack an evaluation artifact into a leak-checked, SHA-256 content-hashed submission bundle (`relaybench.submission.v1`) |
 | `relaybench verify-submission <submission.json>` | Verify schema, leak hygiene, metric recomputation, provenance rules, and the SHA-256 integrity digest |
-| `relaybench contract check <file.relay> [--engine stdlib\|z3]` | Statically prove sender `ensures` guarantees imply recipient `requires` constraints with concrete counterexamples |
+| `relaybench contract check <file.relay> [--engine stdlib\|z3]` | Statically prove sender `ensures` guarantees imply recipient `requires` constraints with concrete counterexamples, including budgets, stage ordering, and non-regression thresholds ([docs/contracts.md](docs/contracts.md)) |
 | `relaybench contract verify <file.relay> --run run.json --suite <slug> --stage <id> [--pins pins.json]` | Enforce executable handoff contracts against RelayBench grader evidence and optional Redbox `verify-pins` JSON |
 
 ---
@@ -178,7 +178,7 @@ The same reporter is available locally as `relaybench handoff score HANDOFF.md -
 - **Static score != empirical retention:** `relaybench handoff score` audits document quality statically; measuring actual downstream transfer requires paired trials via `relaybench eval`.
 - **Strictly binding compute budgets:** `relaybench route --budget-usd X` never silently clamps to a hidden minimum floor; infeasible budgets exit non-zero and report the exact minimum cost.
 - **Clean-room long-horizon protocol:** `relaybench eval --stage-timeout 3600` supports 1-hour hard-context-reset shifts with per-leg `handoff_bytes` telemetry, `relaybench audit` verifies raw JSONL transcripts stay inside the target container without network egress or hidden-artifact peeks, and `relaybench verify --max-crucible-jaccard 0.35` reports and optionally gates Crucible-vs-oracle lexical independence.
-- **Documentation:** See [docs/task-format.md](docs/task-format.md), [docs/scoring.md](docs/scoring.md), and [docs/provenance.md](docs/provenance.md).
+- **Documentation:** See [docs/task-format.md](docs/task-format.md), [docs/scoring.md](docs/scoring.md), [docs/contracts.md](docs/contracts.md), and [docs/provenance.md](docs/provenance.md).
 
 ## Recent Community Additions
 

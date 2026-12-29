@@ -21,6 +21,7 @@ import time
 import uuid
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -141,6 +142,17 @@ def _verify_git_worktree_support(workspace: Path) -> None:
     proc = subprocess.run([git_bin, "--version"], cwd=str(workspace), capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         raise RuntimeError("`git --version` failed; refusing to silently degrade swarm isolation.")
+
+
+def _known_millicents(value: Any) -> int | None:
+    return value if type(value) is int and value >= 0 else None
+
+
+def _leg_duration_fields(elapsed_sec: float) -> dict[str, Any]:
+    return {
+        "duration_sec": round(elapsed_sec, 3),
+        "duration_ms": math.ceil(Fraction(elapsed_sec) * 1000),
+    }
 
 
 def _normalize_openrouter_return(raw: Any) -> dict[str, Any]:
@@ -312,6 +324,7 @@ def run_evaluation(
                     leg_t0 = time.monotonic()
                     returned_model: str | None = None
                     leg_cost: float | None = 0.0
+                    leg_cost_millicents: int | None = 0 if driver in {"oracle", "nop"} else None
                     leg_cost_source = "calibration_zero" if driver in {"oracle", "nop"} else "cli_untracked"
                     leg_accounting_ok = driver in {"oracle", "nop"}
                     prompt_toks: int | None = None
@@ -382,6 +395,7 @@ def run_evaluation(
                                 or_res = _normalize_openrouter_return(raw_res)
                                 returned_model = or_res.get("returned_model")
                                 leg_cost = or_res.get("cost_usd")
+                                leg_cost_millicents = _known_millicents(or_res.get("cost_millicents"))
                                 leg_cost_source = str(or_res.get("cost_source") or "unknown")
                                 leg_accounting_ok = bool(or_res.get("accounting_complete", False))
                                 prompt_toks = or_res.get("prompt_tokens")
@@ -410,6 +424,7 @@ def run_evaluation(
                                 acc = exc.accounting or {}
                                 returned_model = exc.returned_model
                                 leg_cost = acc.get("cost_usd")
+                                leg_cost_millicents = _known_millicents(acc.get("cost_millicents"))
                                 leg_cost_source = str(acc.get("cost_source") or "error_zero")
                                 leg_accounting_ok = bool(acc.get("accounting_complete", False))
                                 prompt_toks = acc.get("prompt_tokens")
@@ -553,12 +568,13 @@ def run_evaluation(
                             "handoff_doc_score": ho_score,
                             "handoff_bytes": ho_bytes,
                             "cost_usd": round(numeric_leg_cost, 6),
+                            **({} if leg_cost_millicents is None else {"cost_millicents": leg_cost_millicents}),
                             "cost_source": leg_cost_source,
                             "accounting_complete": leg_accounting_ok,
                             "prompt_tokens": prompt_toks,
                             "completion_tokens": comp_toks,
                             "total_tokens": tot_toks,
-                            "duration_sec": round(time.monotonic() - leg_t0, 3),
+                            **_leg_duration_fields(time.monotonic() - leg_t0),
                             **({"error": stage_error, "error_code": stage_error_code} if stage_error else {}),
                         }
                     )
