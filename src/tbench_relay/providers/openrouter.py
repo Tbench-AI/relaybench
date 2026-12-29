@@ -57,12 +57,12 @@ _PUBLIC_REDACT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
-def sanitize_public_error(text: str) -> str:
+def sanitize_public_error(text: str, *, max_chars: int | None = 300) -> str:
     """Redact API keys, provider billing IDs, PEM private key blocks, tokens, and user paths."""
     cleaned = str(text or "")
     for repl, pat in _PUBLIC_REDACT_PATTERNS:
         cleaned = pat.sub(repl, cleaned)
-    return cleaned[:300]
+    return cleaned[:max_chars]
 
 
 def matches_protected_glob(rel_posix: str, pattern: str) -> bool:
