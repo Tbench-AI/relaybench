@@ -29,7 +29,7 @@ body:
     attributes:
       label: Preferred Track
       options:
-        - Co-authored public Apache-2.0 suite + public leaderboard track
+        - Co-authored public Apache 2.0-NC suite + public leaderboard track
         - Private held-out suite split (zero training contamination)
         - Both public reference suite + private held-out split
     validations:

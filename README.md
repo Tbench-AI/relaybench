@@ -2,7 +2,7 @@
 
 > **Test what survives when one coding agent hands a repository to another.**
 
-[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+[![License: Apache 2.0-NC](https://img.shields.io/badge/License-Apache--2.0--NC-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
 [![Zero Dependencies](https://img.shields.io/badge/runtime%20deps-0%20stdlib%20only-brightgreen.svg)](pyproject.toml)
 
@@ -37,6 +37,10 @@ run for which no other run is cheaper at the same or higher pass rate, or more r
 the same cost. The second chart counts trials that kept full credit through each successive
 leg. It shows where trials lost credit. Measuring the effect of removing a leg requires
 a separate run. Incomplete cost tracking hides the cost plot.
+
+**Upcoming release channels.** The first published `v*` tag will enable
+PyPI packages and signed GHCR images, with a formula for the Homebrew tap.
+See the [release runbook](docs/releasing.md).
 
 Example `relaybench handoff score` output:
 
@@ -200,9 +204,9 @@ We actively need community PRs, new language/framework suites, harness adapters,
 
 | Repository | Focus | License | Live Page |
 | --- | --- | --- | --- |
-| [**Tbench-AI/relaybench**](https://github.com/Tbench-AI/relaybench) | Multi-agent coding handoff benchmark, `HANDOFF.md` linter, formal handoff contracts & 45-model budget router | Apache-2.0 | [relay.tbench.in](https://relay.tbench.in) |
-| [**Tbench-AI/redbox**](https://github.com/Tbench-AI/redbox) | Stdio MCP security firewall (`redbox.lock`), SARIF scanner & 8-vector SafePass@1 benchmark | Apache-2.0 | [redbox.tbench.in](https://redbox.tbench.in) |
-| [**Tbench-AI/zero**](https://github.com/Tbench-AI/zero) | Z3-verified multi-vendor GPU kernel compiler (CUDA `sm_90a` WGMMA, ROCm HIP, Metal 3.1, Vulkan, C11) with physical H100 benchmarks | Apache-2.0 | [tbench.in/zero](https://tbench.in/zero) |
+| [**Tbench-AI/relaybench**](https://github.com/Tbench-AI/relaybench) | Multi-agent coding handoff benchmark, `HANDOFF.md` linter, formal handoff contracts & 45-model budget router | Apache 2.0-NC | [relay.tbench.in](https://relay.tbench.in) |
+| [**Tbench-AI/redbox**](https://github.com/Tbench-AI/redbox) | Stdio MCP security firewall (`redbox.lock`), SARIF scanner & 8-vector SafePass@1 benchmark | Apache 2.0-NC | [redbox.tbench.in](https://redbox.tbench.in) |
+| [**Tbench-AI/zero**](https://github.com/Tbench-AI/zero) | Z3-verified multi-vendor GPU kernel compiler (CUDA `sm_90a` WGMMA, ROCm HIP, Metal 3.1, Vulkan, C11) with physical H100 benchmarks | Apache 2.0-NC | [tbench.in/zero](https://tbench.in/zero) |
 
 ---
 
@@ -210,4 +214,4 @@ We actively need community PRs, new language/framework suites, harness adapters,
 
 Submit a benchmark run via PR using `relaybench submit-pack` and `relaybench verify-submission` (see [submissions/README.md](submissions/README.md)) or request an official run via [GitHub Issues](https://github.com/Tbench-AI/relaybench/issues/new/choose). Contributions of new multi-stage suites (`relaybench new-task`), handoff lint rules, and driver adapters are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
 
-Apache-2.0 - see [LICENSE](LICENSE) and [NOTICE](NOTICE). Hosted leaderboards & private held-out evaluations: [relay.tbench.in](https://relay.tbench.in).
+Apache 2.0-NC (`LicenseRef-Apache-2.0-NC`, source-available: Apache-2.0 terms with Section 10 No Claude exclusion, not OSI-approved open source) - see [LICENSE](LICENSE) and [NOTICE](NOTICE). Hosted leaderboards & private held-out evaluations: [relay.tbench.in](https://relay.tbench.in).
