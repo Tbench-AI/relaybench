@@ -10,11 +10,12 @@ import math
 import os
 import re
 import stat
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 SUPPORTED_SCHEMA_VERSIONS: frozenset[str] = frozenset({"relay-0.1"})
+SUPPORTED_TOPOLOGIES: frozenset[str] = frozenset({"sequential", "swarm_fanout", "swarm_worktree", "multi_repo"})
 _STAGE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
 _DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
 
@@ -89,6 +90,45 @@ def validate_suite_manifest(meta: Mapping[str, Any]) -> None:
     for idx, pat in enumerate(protected_globs):
         validate_relative_path(pat, field=f"environment.protected_globs[{idx}]")
 
+    topology = str(meta.get("topology") or "sequential").strip()
+    if topology not in SUPPORTED_TOPOLOGIES:
+        raise ValueError(
+            f"Suite `{slug}` uses unsupported relay.topology {topology!r} "
+            f"(supported: {sorted(SUPPORTED_TOPOLOGIES)})."
+        )
+
+    repos = meta.get("repos")
+    if repos is not None:
+        if not isinstance(repos, list):
+            raise ValueError(f"Suite `{slug}` environment.repos must be a list of repo tables.")
+        seen_repo_names: set[str] = set()
+        norm_repo_paths: list[str] = []
+        for idx, repo in enumerate(repos):
+            if not isinstance(repo, Mapping):
+                raise ValueError(f"Suite `{slug}` environment.repos[{idx}] must be a table/dict.")
+            rname = str(repo.get("name") or "").strip()
+            if not rname or not _STAGE_ID_RE.match(rname):
+                raise ValueError(f"Suite `{slug}` environment.repos[{idx}] has invalid name {rname!r}.")
+            if rname in seen_repo_names:
+                raise ValueError(f"Suite `{slug}` has duplicate repo name {rname!r}.")
+            seen_repo_names.add(rname)
+            rpath = validate_relative_path(repo.get("path") or rname, field=f"environment.repos[{rname}].path")
+            for prev in norm_repo_paths:
+                if rpath == prev or rpath.startswith(prev + "/") or prev.startswith(rpath + "/"):
+                    raise ValueError(
+                        f"Suite `{slug}` has overlapping multi-repo paths: {prev!r} and {rpath!r}."
+                    )
+            norm_repo_paths.append(rpath)
+            r_globs = repo.get("protected_globs") or []
+            if not isinstance(r_globs, list):
+                raise ValueError(f"Suite `{slug}` environment.repos[{rname}].protected_globs must be a list.")
+            for gidx, pat in enumerate(r_globs):
+                validate_relative_path(pat, field=f"environment.repos[{rname}].protected_globs[{gidx}]")
+    if topology == "multi_repo" and (not isinstance(repos, list) or len(repos) < 2):
+        raise ValueError(
+            f"Suite `{slug}` with topology='multi_repo' must declare at least 2 [[environment.repos]] entries."
+        )
+
     stages = meta.get("stages")
     if not isinstance(stages, list) or not stages:
         raise ValueError(f"Suite `{slug}` must define at least one [[relay.stages]] entry.")
@@ -137,6 +177,7 @@ def validate_directory_tree(
     label: str = "directory",
     ignore_cache: bool = False,
     ignore_git: bool = False,
+    ignore_git_roots: Sequence[str] = (),
     max_files: int = DEFAULT_MAX_FILES,
     max_depth: int = DEFAULT_MAX_DEPTH,
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
@@ -156,6 +197,11 @@ def validate_directory_tree(
         raise ValueError(f"{label} must be a directory: {root}")
 
     resolved_root = root.resolve()
+    git_root_set = {
+        validate_relative_path(r, field="ignore_git_roots")
+        for r in ignore_git_roots
+        if str(r).strip() and str(r).strip() != "."
+    }
     file_count = 0
     total_bytes = 0
     deepest = 0
@@ -178,7 +224,11 @@ def validate_directory_tree(
             if not stat.S_ISDIR(st.st_mode):
                 rel = dpath.relative_to(resolved_root).as_posix()
                 raise ValueError(f"{label} contains non-directory entry where directory expected: {rel}")
-            if (ignore_cache and dname in _CACHE_DIR_NAMES) or (ignore_git and depth == 0 and dname == ".git"):
+            rel_dir_posix = rel_dir.as_posix()
+            is_allowed_git_dir = dname == ".git" and (
+                (ignore_git and depth == 0) or (rel_dir_posix in git_root_set)
+            )
+            if (ignore_cache and dname in _CACHE_DIR_NAMES) or is_allowed_git_dir:
                 # Still inspect immediate entries inside cache dirs to prevent hiding symlinks/FIFOs there
                 for c_dp, c_dirs, c_files in os.walk(dpath, followlinks=False):
                     for cd in c_dirs:
@@ -203,7 +253,7 @@ def validate_directory_tree(
                 raise ValueError(f"{label} contains disallowed special/non-regular file: {rel}")
             if ignore_cache and fname.endswith(".pyc"):
                 continue
-            if ignore_git and depth == 0 and fname == ".git":
+            if fname == ".git" and ((ignore_git and depth == 0) or (rel_dir.as_posix() in git_root_set)):
                 continue
             try:
                 fpath.resolve().relative_to(resolved_root)

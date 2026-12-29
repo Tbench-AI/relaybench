@@ -592,7 +592,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_ev.add_argument("--chain", help="Comma-separated model IDs per stage. Use native IDs for CLI presets.")
     p_ev.add_argument("--trials", type=int, default=1)
     p_ev.add_argument("--sandbox", choices=["local", "docker"], default="local")
-    p_ev.add_argument("--topology", choices=["sequential", "swarm_worktree"], default="sequential", help="swarm_worktree runs fan-out stages in parallel git worktrees and merges the branches (needs git).")
+    p_ev.add_argument(
+        "--topology",
+        choices=["sequential", "swarm_worktree", "multi_repo"],
+        default="sequential",
+        help="swarm_worktree runs fan-out stages in parallel git worktrees; multi_repo isolates coupled service repos under /workspace.",
+    )
     p_ev.add_argument("--cli-template", help="Command template for --driver cli ({model}, {workspace}, {instruction}). Each placeholder stays one argument; quote template paths that contain spaces.")
     p_ev.add_argument("--base-url", help="OpenAI-compatible API root, e.g. http://127.0.0.1:8000/v1")
     p_ev.add_argument("--api-base-url", default=DEFAULT_OPENROUTER_CHAT_URL)

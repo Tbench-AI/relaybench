@@ -1,0 +1,9 @@
+{
+  "incident_id": "INC-2026-409",
+  "summary": "Previously committed v2 event replayed as downgraded v1 envelope alongside stale clock-skew batch",
+  "failure_modes": [
+    "schema_downgrade_replay",
+    "clock_skew_exceeded",
+    "non_atomic_partial_commit"
+  ]
+}

@@ -21,6 +21,30 @@ def _parse_manifest(slug: str, toml_text: str, source_kind: str, fs_path: Path |
     env = raw.get("environment") or {}
     verifier = raw.get("verifier") or {}
     stages = list(relay.get("stages") or [])
+    raw_repos = list(env.get("repos") or [])
+    repos: list[dict[str, Any]] = []
+    repo_protected_globs: dict[str, list[str]] = {}
+    protected_globs: list[str] = [
+        validate_relative_path(pat, field=f"environment.protected_globs[{idx}]")
+        for idx, pat in enumerate(list(env.get("protected_globs") or []))
+    ]
+    for idx, r in enumerate(raw_repos):
+        if not isinstance(r, dict):
+            repos.append(r)
+            continue
+        rname = str(r.get("name") or "").strip()
+        rpath = validate_relative_path(r.get("path") or rname, field=f"environment.repos[{idx}].path")
+        rglobs = [
+            validate_relative_path(pat, field=f"environment.repos[{rname or idx}].protected_globs[{gidx}]")
+            for gidx, pat in enumerate(list(r.get("protected_globs") or []))
+        ]
+        repos.append({"name": rname, "path": rpath, "protected_globs": rglobs})
+        repo_protected_globs[rname] = rglobs
+        for g in rglobs:
+            full_pat = f"{rpath}/{g}"
+            if full_pat not in protected_globs:
+                protected_globs.append(full_pat)
+
     meta = {
         "slug": slug,
         "name": str(task.get("name") or f"tbench-relay/{slug}"),
@@ -41,10 +65,9 @@ def _parse_manifest(slug: str, toml_text: str, source_kind: str, fs_path: Path |
             relay.get("regrade_max_diff") if relay.get("regrade_max_diff") is not None else 0.0
         ),
         "default_chain": list(relay.get("default_chain") or []),
-        "protected_globs": [
-            validate_relative_path(pat, field=f"environment.protected_globs[{idx}]")
-            for idx, pat in enumerate(list(env.get("protected_globs") or []))
-        ],
+        "protected_globs": protected_globs,
+        "repos": repos,
+        "repo_protected_globs": repo_protected_globs,
         "network_mode": str(verifier.get("network_mode") or env.get("network_mode") or "no-network"),
         "stages": stages,
         "stage_count": len(stages),

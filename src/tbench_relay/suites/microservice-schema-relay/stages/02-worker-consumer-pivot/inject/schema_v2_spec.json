@@ -1,0 +1,7 @@
+{
+  "schema_version": 2,
+  "required_new_fields": ["idempotency_key", "trace_id", "routing_shard"],
+  "backward_compatible_v1": true,
+  "dedup_key_v1": "event_id",
+  "dedup_key_v2": "idempotency_key"
+}
