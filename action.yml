@@ -25,6 +25,18 @@ inputs:
     description: "Output Markdown summary file path."
     required: false
     default: "relay-handoff-report.md"
+  post-comment:
+    description: "Set to 'true' to post or update one sticky pull-request comment with the score, file grounding, stale line ranges, and contract status. The calling job needs `permissions: pull-requests: write`; without it the comment is skipped and the gate result is unchanged."
+    required: false
+    default: "false"
+  github-token:
+    description: "Token used to post the pull-request comment when post-comment is 'true'."
+    required: false
+    default: ${{ github.token }}
+  contract:
+    description: "Optional path to a .relay contract to statically check and summarize in the pull-request comment."
+    required: false
+    default: ""
 
 outputs:
   score:
@@ -55,6 +67,9 @@ runs:
         RB_MAX_BYTES: ${{ inputs.max-bytes }}
         RB_MIN_SCORE: ${{ inputs.min-score }}
         RB_MD_OUT: ${{ inputs.markdown-out }}
+        RB_POST_COMMENT: ${{ inputs.post-comment }}
+        RB_CONTRACT: ${{ inputs.contract }}
+        GITHUB_TOKEN: ${{ inputs.github-token }}
       run: |
         set -euo pipefail
         set +e
@@ -72,8 +87,16 @@ runs:
           --max-bytes "$RB_MAX_BYTES" \
           --format markdown \
           --out "$RB_MD_OUT" || true
+        COMMENT_ARGS=()
+        if [ "$RB_POST_COMMENT" = "true" ]; then
+          COMMENT_ARGS+=(--comment-pr)
+          if [ -n "$RB_CONTRACT" ]; then
+            COMMENT_ARGS+=(--contract "$RB_CONTRACT")
+          fi
+        fi
         relaybench handoff score "$RB_PATH" \
           --root "$RB_ROOT" \
           --max-bytes "$RB_MAX_BYTES" \
           --min-score "$RB_MIN_SCORE" \
-          --explain
+          --explain \
+          ${COMMENT_ARGS[@]+"${COMMENT_ARGS[@]}"}
