@@ -11,6 +11,7 @@ from typing import Any
 
 from . import __version__
 from .audit import audit_transcript, render_audit_terminal
+from .batch_audit import audit_transcript_directory, render_batch_audit_markdown
 from .contracts import (
     CONTRACT_SCHEMA_VERSION,
     check_contract_static,
@@ -488,6 +489,26 @@ def _cmd_contract(args: argparse.Namespace) -> int:
     return 0 if res["passed"] else 1
 
 
+def _cmd_audit_dir(args: argparse.Namespace) -> int:
+    rep = audit_transcript_directory(
+        Path(args.directory),
+        container=args.container,
+        protected_globs=tuple(args.protected_glob) if args.protected_glob else ("config/suite_spec.json",),
+        forbidden_patterns=tuple(args.forbid or ()),
+    )
+    if args.format == "json":
+        _emit_output(json.dumps(rep, indent=2) + "\n", args.out)
+    elif args.format == "markdown":
+        _emit_output(render_batch_audit_markdown(rep), args.out)
+    else:
+        status = "CLEAN" if rep["all_clean"] else "VIOLATIONS"
+        _emit_output(
+            f"RELAYBENCH   Batch clean-room audit [{status}]: {rep['clean_files']}/{rep['total_files']} clean\n",
+            args.out,
+        )
+    return 0 if rep["all_clean"] else 1
+
+
 def _cmd_audit(args: argparse.Namespace) -> int:
     res = audit_transcript(
         Path(args.path),
@@ -686,6 +707,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_au.add_argument("--format", choices=["terminal", "json"], default="terminal")
     p_au.add_argument("--out", help="Optional output file path.")
     p_au.set_defaults(func=_cmd_audit)
+
+    p_ad = sub.add_parser("audit-dir", help="Batch-audit a directory of JSONL agent transcripts for clean-room compliance.")
+    p_ad.add_argument("directory", help="Directory containing .jsonl transcript files.")
+    p_ad.add_argument("--container", help="Expected isolated container name.")
+    p_ad.add_argument("--protected-glob", action="append", help="Protected workspace glob (repeatable).")
+    p_ad.add_argument("--forbid", action="append", help="Additional forbidden regex pattern (repeatable).")
+    p_ad.add_argument("--format", choices=["terminal", "json", "markdown"], default="terminal")
+    p_ad.add_argument("--out", help="Optional output file path.")
+    p_ad.set_defaults(func=_cmd_audit_dir)
 
     return parser
 
