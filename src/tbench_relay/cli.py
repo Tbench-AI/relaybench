@@ -11,6 +11,8 @@ from typing import Any
 
 from . import __version__
 from .audit import audit_transcript, render_audit_terminal
+from .crucible import verify_crucible_summary
+from .leaderboard import build_leaderboard_rows, render_leaderboard_markdown
 from .contracts import (
     CONTRACT_SCHEMA_VERSION,
     check_contract_static,
@@ -550,6 +552,43 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     return 0 if res["clean_room"] else 1
 
 
+def _cmd_verify_crucible(args: argparse.Namespace) -> int:
+    raw = json.loads(Path(args.controls).read_text(encoding="utf-8"))
+    controls = raw["controls"] if isinstance(raw, dict) and "controls" in raw else raw
+    oracle_text = Path(args.oracle).read_text(encoding="utf-8") if args.oracle else None
+    alt_text = Path(args.alt).read_text(encoding="utf-8") if args.alt else None
+    res = verify_crucible_summary(
+        controls,
+        oracle_text=oracle_text,
+        alt_text=alt_text,
+        max_jaccard=args.max_jaccard,
+    )
+    if args.format == "json":
+        _emit_output(json.dumps(res, indent=2) + "\n", args.out)
+    else:
+        status = "PASS" if res["valid"] else "FAIL"
+        jacc = f"{res['token_jaccard']:.4f}" if res["token_jaccard"] is not None else "-"
+        lines = [
+            f"RELAYBENCH   Crucible Gate: {status} ({res['passed_controls']}/{res['total_controls']} controls, "
+            f"ablations={res['ablations_caught']}/{res['ablations_total']}, regrade_diff={res['regrade_diff']}, jaccard={jacc})",
+        ]
+        for err in res["errors"]:
+            lines.append(f"             ERROR: {err}")
+        _emit_output("\n".join(lines) + "\n", args.out)
+    return 0 if res["valid"] else 1
+
+
+def _cmd_leaderboard(args: argparse.Namespace) -> int:
+    raw = json.loads(Path(args.input).read_text(encoding="utf-8"))
+    entries = raw["entries"] if isinstance(raw, dict) and "entries" in raw else raw
+    rows = build_leaderboard_rows(entries)
+    if args.format == "json":
+        _emit_output(json.dumps({"rows": rows}, indent=2) + "\n", args.out)
+    else:
+        _emit_output(render_leaderboard_markdown(rows, title=args.title), args.out)
+    return 0
+
+
 def _cmd_verify_submission(args: argparse.Namespace) -> int:
     res = verify_submission_file(Path(args.path))
     if args.format == "json":
@@ -743,6 +782,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_ah.add_argument("--format", choices=["terminal", "json"], default="terminal")
     p_ah.add_argument("--out", help="Optional output file path.")
     p_ah.set_defaults(func=_cmd_analyze_handoff)
+
+    p_vc = sub.add_parser("verify-crucible", help="Validate a Crucible control matrix (starter/oracle/alt/regrade/ablations) and token Jaccard independence.")
+    p_vc.add_argument("controls", help="Path to JSON file containing a controls list or {\"controls\": [...]}.")
+    p_vc.add_argument("--oracle", help="Optional path to oracle solution source for token Jaccard check.")
+    p_vc.add_argument("--alt", help="Optional path to alt-solution source for token Jaccard check.")
+    p_vc.add_argument("--max-jaccard", type=float, default=0.35, help="Strict upper bound for oracle vs alt token Jaccard (default: 0.35).")
+    p_vc.add_argument("--format", choices=["terminal", "json"], default="terminal")
+    p_vc.add_argument("--out", help="Optional output file path.")
+    p_vc.set_defaults(func=_cmd_verify_crucible)
+
+    p_lb = sub.add_parser("leaderboard", help="Rank multi-agent / cross-harness results by pass rate, rewrite churn, and cost per solved stage.")
+    p_lb.add_argument("input", help="Path to JSON file containing entries list or {\"entries\": [...]}.")
+    p_lb.add_argument("--title", default="RelayBench Multi-Agent Handoff Leaderboard")
+    p_lb.add_argument("--format", choices=["markdown", "json"], default="markdown")
+    p_lb.add_argument("--out", help="Optional output file path.")
+    p_lb.set_defaults(func=_cmd_leaderboard)
 
     return parser
 
