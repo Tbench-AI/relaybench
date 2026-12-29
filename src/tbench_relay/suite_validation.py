@@ -1,7 +1,7 @@
 """Strict suite manifest and filesystem safety validation for RelayBench.
 
-Prevents path traversal, symlink escapes, unbounded directory trees, and
-malformed suite manifests before materialization or execution.
+Prevents path traversal, symlink and Windows reparse-point escapes, unbounded
+directory trees, and malformed suite manifests before materialization or execution.
 """
 
 from __future__ import annotations
@@ -121,21 +121,37 @@ def validate_suite_manifest(meta: Mapping[str, Any]) -> None:
                 )
 
 
+def _is_link(path: Path, st: os.stat_result) -> bool:
+    """Return True for a symlink, a Windows directory junction, or any other reparse point."""
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    if getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        return True
+    isjunction = getattr(os.path, "isjunction", None)
+    return bool(isjunction is not None and isjunction(path))
+
+
 def validate_directory_tree(
     root: Path,
     *,
     label: str = "directory",
     ignore_cache: bool = False,
+    ignore_git: bool = False,
     max_files: int = DEFAULT_MAX_FILES,
     max_depth: int = DEFAULT_MAX_DEPTH,
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
     max_total_bytes: int = DEFAULT_MAX_TOTAL_BYTES,
 ) -> dict[str, int]:
-    """Verify a directory tree contains only safe regular files/dirs within resource bounds."""
+    """Verify a directory tree contains only safe regular files/dirs within resource bounds.
+
+    Symlinks, Windows directory junctions and other reparse points are rejected everywhere.
+    `ignore_git` leaves the root-level `.git` entry out of the size, count and depth limits, but links
+    and special files inside it are still rejected.
+    """
     if not root.exists():
         raise ValueError(f"{label} does not exist: {root}")
-    if root.is_symlink():
-        raise ValueError(f"{label} root must not be a symlink: {root}")
+    if _is_link(root, os.lstat(root)):
+        raise ValueError(f"{label} root must not be a symlink or reparse point: {root}")
     if not root.is_dir():
         raise ValueError(f"{label} must be a directory: {root}")
 
@@ -156,23 +172,23 @@ def validate_directory_tree(
         for dname in dirnames:
             dpath = dp / dname
             st = os.lstat(dpath)
-            if stat.S_ISLNK(st.st_mode):
+            if _is_link(dpath, st):
                 rel = dpath.relative_to(resolved_root).as_posix()
-                raise ValueError(f"{label} contains disallowed symlink directory: {rel}")
+                raise ValueError(f"{label} contains disallowed symlink or reparse-point directory: {rel}")
             if not stat.S_ISDIR(st.st_mode):
                 rel = dpath.relative_to(resolved_root).as_posix()
                 raise ValueError(f"{label} contains non-directory entry where directory expected: {rel}")
-            if ignore_cache and dname in _CACHE_DIR_NAMES:
+            if (ignore_cache and dname in _CACHE_DIR_NAMES) or (ignore_git and depth == 0 and dname == ".git"):
                 # Still inspect immediate entries inside cache dirs to prevent hiding symlinks/FIFOs there
                 for c_dp, c_dirs, c_files in os.walk(dpath, followlinks=False):
                     for cd in c_dirs:
                         cst = os.lstat(Path(c_dp) / cd)
-                        if stat.S_ISLNK(cst.st_mode) or not stat.S_ISDIR(cst.st_mode):
-                            raise ValueError(f"{label} contains disallowed entry in cache dir: {cd}")
+                        if _is_link(Path(c_dp) / cd, cst) or not stat.S_ISDIR(cst.st_mode):
+                            raise ValueError(f"{label} contains disallowed entry in {dname} dir: {cd}")
                     for cf in c_files:
                         cst = os.lstat(Path(c_dp) / cf)
-                        if stat.S_ISLNK(cst.st_mode) or not stat.S_ISREG(cst.st_mode):
-                            raise ValueError(f"{label} contains disallowed file in cache dir: {cf}")
+                        if _is_link(Path(c_dp) / cf, cst) or not stat.S_ISREG(cst.st_mode):
+                            raise ValueError(f"{label} contains disallowed file in {dname} dir: {cf}")
                 continue
             kept_dirs.append(dname)
         dirnames[:] = kept_dirs
@@ -181,11 +197,13 @@ def validate_directory_tree(
             fpath = dp / fname
             st = os.lstat(fpath)
             rel = fpath.relative_to(resolved_root).as_posix()
-            if stat.S_ISLNK(st.st_mode):
-                raise ValueError(f"{label} contains disallowed symlink file: {rel}")
+            if _is_link(fpath, st):
+                raise ValueError(f"{label} contains disallowed symlink or reparse-point file: {rel}")
             if not stat.S_ISREG(st.st_mode):
                 raise ValueError(f"{label} contains disallowed special/non-regular file: {rel}")
             if ignore_cache and fname.endswith(".pyc"):
+                continue
+            if ignore_git and depth == 0 and fname == ".git":
                 continue
             try:
                 fpath.resolve().relative_to(resolved_root)

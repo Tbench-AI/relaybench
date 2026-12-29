@@ -603,7 +603,7 @@ def stage_prompts(workspace: Path, instruction_text: str) -> tuple[str, str]:
     files_ctx: list[str] = []
     ws_root = workspace.resolve()
     for fp in sorted(ws_root.rglob("*")):
-        if fp.is_symlink():
+        if fp.is_symlink() or ".git" in fp.relative_to(ws_root).parts:
             continue
         if fp.is_file() and fp.stat().st_size <= 64_000 and "__pycache__" not in fp.parts:
             rel = fp.relative_to(ws_root).as_posix()

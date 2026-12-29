@@ -62,7 +62,9 @@ def test_budget_router_rejects_nan_inf_enforces_exact_min_and_open_weights() -> 
         )
 
 
-def test_calibration_identity_not_verified_and_swarm_worktree_refuses_silent_fallback() -> None:
+def test_calibration_identity_not_verified_and_swarm_worktree_refuses_silent_fallback(
+    monkeypatch, tmp_path: Path
+) -> None:
     ident = verify_leg_identity(
         requested_model="openai/gpt-5.4",
         resolved_model="openai/gpt-5.4",
@@ -72,7 +74,13 @@ def test_calibration_identity_not_verified_and_swarm_worktree_refuses_silent_fal
     assert ident.identity_verified is False
     assert ident.returned_model is None
 
-    with pytest.raises(NotImplementedError):
+    empty_path = tmp_path / "empty_path"
+    empty_path.mkdir()
+    monkeypatch.setenv("PATH", str(empty_path))
+    monkeypatch.chdir(empty_path)
+    sequential = run_evaluation(suite_selectors=["ledger-settlement-relay"], driver="nop")
+    assert sequential["execution"]["topology_actual"] == "sequential"
+    with pytest.raises(RuntimeError, match="git"):
         run_evaluation(
             suite_selectors=["ledger-settlement-relay"],
             driver="oracle",

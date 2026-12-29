@@ -20,6 +20,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from fractions import Fraction
 from pathlib import Path
@@ -28,7 +29,7 @@ from typing import Any
 from . import RELAY_SPEC_VERSION, RELAY_VERIFIER_VERSION
 from .handoff import audit_handoff
 from .metrics import aggregate_task_trials, compute_relay_metrics, is_clean_pass, is_trial_valid
-from .models import classify_specs, resolve_model, verify_leg_identity
+from .models import ModelSpec, classify_specs, resolve_model, verify_leg_identity
 from .providers import openai_compat
 from .providers.openrouter import (
     DEFAULT_OPENROUTER_CHAT_URL,
@@ -56,6 +57,20 @@ from .verify import (
     _safe_read_handoff,
     grade_cumulative_workspace,
 )
+from .worktree import (
+    GIT_METADATA_GLOBS,
+    MAX_PARALLEL_WORKERS,
+    SwarmGitError,
+    SwarmWorker,
+    SwarmWorktreeManager,
+    commit_stage_state,
+    init_trial_repo,
+    reject_git_metadata,
+    verify_git_worktree_support,
+)
+
+_LIVE_API_DRIVERS = frozenset({"openrouter", "openai-compat"})
+_CALIBRATION_DRIVERS = frozenset({"oracle", "nop"})
 
 
 def _apply_file_blocks(
@@ -98,6 +113,80 @@ def _default_openrouter_stage(
 _run_openrouter_stage = _default_openrouter_stage
 
 
+def _split_windows_command_line(command: str) -> list[str]:
+    """Split a command line by the Microsoft C runtime rules that `subprocess.list2cmdline` writes.
+
+    A double quote toggles quoting and is dropped. Backslashes are literal unless they precede a double
+    quote, where `2n` of them give `n` backslashes and `2n + 1` give `n` backslashes and a literal quote.
+    """
+    args: list[str] = []
+    current: list[str] = []
+    in_quotes = False
+    started = False
+    backslashes = 0
+    for char in command:
+        if char == "\\":
+            backslashes += 1
+            continue
+        if char == '"':
+            current.append("\\" * (backslashes // 2))
+            if backslashes % 2:
+                current.append('"')
+            else:
+                in_quotes = not in_quotes
+            backslashes = 0
+            started = True
+            continue
+        if backslashes:
+            current.append("\\" * backslashes)
+            backslashes = 0
+            started = True
+        if char in " \t" and not in_quotes:
+            if started:
+                args.append("".join(current))
+                current = []
+                started = False
+            continue
+        current.append(char)
+        started = True
+    if in_quotes:
+        raise ValueError("No closing quotation")
+    if backslashes:
+        current.append("\\" * backslashes)
+        started = True
+    if started:
+        args.append("".join(current))
+    return args
+
+
+def _render_cli_args(
+    cli_template: str,
+    *,
+    model_id: str,
+    workspace: Path,
+    instruction_path: Path,
+    windows: bool | None = None,
+) -> list[str]:
+    """Split the template into arguments first, then fill `{model}`, `{workspace}` and `{instruction}`.
+
+    Each placeholder is replaced inside the argument that holds it, so a path with spaces or backslashes
+    stays one argument. Quote a template path that has spaces. `windows` selects Windows quoting rules
+    and defaults to the host platform.
+    """
+    use_windows = os.name == "nt" if windows is None else windows
+    values = {"model": model_id, "workspace": str(workspace), "instruction": str(instruction_path)}
+    try:
+        tokens = _split_windows_command_line(cli_template) if use_windows else shlex.split(cli_template)
+        args = [token.format(**values) for token in tokens]
+    except KeyError as exc:
+        raise ValueError(f"Invalid --cli-template: unknown placeholder {{{exc.args[0]}}}.") from exc
+    except (ValueError, IndexError, AttributeError) as exc:
+        raise ValueError(f"Invalid --cli-template: {exc}") from exc
+    if not args or not args[0]:
+        raise ValueError("Invalid --cli-template: it names no command.")
+    return args
+
+
 def _run_cli_stage(
     *,
     cli_template: str,
@@ -107,12 +196,9 @@ def _run_cli_stage(
     timeout_sec: float = 300.0,
 ) -> tuple[bool, str]:
     """Invoke a user-supplied CLI command template in a scrubbed stage environment."""
-    rendered = cli_template.format(
-        model=model_id,
-        workspace=str(workspace),
-        instruction=str(instruction_path),
+    args = _render_cli_args(
+        cli_template, model_id=model_id, workspace=workspace, instruction_path=instruction_path
     )
-    args = shlex.split(rendered, posix=(os.name != "nt"))
     try:
         proc = subprocess.run(
             args,
@@ -179,6 +265,422 @@ def _normalize_openrouter_return(raw: Any) -> dict[str, Any]:
     raise OpenRouterError("Unexpected return value from OpenRouter stage runner.", error_code="MALFORMED_RESPONSE")
 
 
+@dataclass(frozen=True)
+class _DriverContext:
+    """Run-wide driver settings shared by sequential stages and swarm workers."""
+
+    driver: str
+    sandbox: str
+    topology: str
+    stage_timeout_sec: float
+    cli_template: str | None
+    base_url: str | None
+    api_base_url: str
+    api_key: str | None
+    openrouter_api_key: str
+    catalog: Mapping[str, dict[str, Any]]
+
+
+@dataclass
+class _StageOutcome:
+    """Execution and billing result of one stage, or of one worker inside a fan-out stage."""
+
+    ok: bool = True
+    error: str | None = None
+    error_code: str | None = None
+    returned_model: str | None = None
+    cost_usd: float | None = 0.0
+    cost_millicents: int | None = None
+    cost_source: str = "calibration_zero"
+    cost_complete: bool = True
+    accounting_complete: bool = True
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    total_tokens: int | None = None
+    workspace_tainted: bool = False
+    protected_files_intact: bool = True
+    budget_halted: bool = False
+    infrastructure_error: bool = False
+
+    def fail(self, code: str, message: str) -> None:
+        self.ok = False
+        self.error = message
+        self.error_code = code
+
+    def book(self, accounting: Mapping[str, Any], *, default_source: str) -> None:
+        self.cost_usd = accounting.get("cost_usd")
+        self.cost_millicents = _known_millicents(accounting.get("cost_millicents"))
+        self.cost_complete = self.cost_usd is not None
+        self.cost_source = str(accounting.get("cost_source") or default_source)
+        self.accounting_complete = bool(accounting.get("accounting_complete", False))
+        self.prompt_tokens = accounting.get("prompt_tokens")
+        self.completion_tokens = accounting.get("completion_tokens")
+        self.total_tokens = accounting.get("total_tokens")
+
+
+def _new_outcome(driver: str) -> _StageOutcome:
+    if driver in _CALIBRATION_DRIVERS:
+        return _StageOutcome(cost_millicents=0)
+    return _StageOutcome(cost_source="cli_untracked", accounting_complete=False)
+
+
+def _unbilled_outcome(driver: str) -> _StageOutcome:
+    """Outcome for a worker that returned no record: a paid driver's bill is then unknown, not zero."""
+    outcome = _new_outcome(driver)
+    if driver in _LIVE_API_DRIVERS:
+        outcome.book({}, default_source="unknown")
+    return outcome
+
+
+def _run_driver_stage(
+    ctx: _DriverContext,
+    *,
+    stage: Mapping[str, Any],
+    spec: ModelSpec,
+    suite_dir: Path,
+    workspace: Path,
+    instruction_path: Path,
+    protected_globs: Sequence[str],
+    remaining_budget_usd: float | None,
+    worker_checkout: bool = False,
+) -> _StageOutcome:
+    """Run the configured driver once against `workspace`.
+
+    `worker_checkout` marks a fan-out worker's worktree, whose root `.git` pointer file belongs to the relay.
+    """
+    outcome = _new_outcome(ctx.driver)
+    if ctx.driver == "oracle":
+        ok, out = _run_solve_script(
+            suite_dir / stage["solution"],
+            workspace,
+            suite_root=suite_dir,
+            sandbox=ctx.sandbox,
+            ignore_git=worker_checkout,
+        )
+        if not ok:
+            outcome.fail("SOLVE_ERROR", sanitize_public_error(out or "oracle_solve_failed"))
+            outcome.workspace_tainted = "WORKSPACE_SAFETY_VIOLATION" in out
+    elif ctx.driver in _LIVE_API_DRIVERS:
+        inst_txt = instruction_path.read_text(encoding="utf-8")
+        try:
+            if ctx.driver == "openai-compat":
+                assert ctx.base_url
+                raw_res = openai_compat.run_stage(
+                    ctx.base_url, spec.model_id, inst_txt, workspace, protected_globs, ctx.api_key
+                )
+            elif _run_openrouter_stage is _default_openrouter_stage:
+                raw_res = _run_openrouter_stage(
+                    model_id=spec.model_id,
+                    instruction_text=inst_txt,
+                    workspace=workspace,
+                    api_key=ctx.openrouter_api_key,
+                    base_url=ctx.api_base_url,
+                    protected_globs=protected_globs,
+                    catalog_entry=ctx.catalog.get(spec.model_id),
+                    remaining_budget_usd=remaining_budget_usd,
+                )
+            else:
+                raw_res = _run_openrouter_stage(
+                    model_id=spec.model_id,
+                    instruction_text=inst_txt,
+                    workspace=workspace,
+                    api_key=ctx.openrouter_api_key,
+                    base_url=ctx.api_base_url,
+                )
+            or_res = _normalize_openrouter_return(raw_res)
+            outcome.returned_model = or_res.get("returned_model")
+            outcome.book(or_res, default_source="unknown")
+        except OpenRouterError as exc:
+            outcome.fail(exc.error_code, sanitize_public_error(str(exc)))
+            outcome.budget_halted = exc.error_code == "BUDGET_EXCEEDED"
+            outcome.returned_model = exc.returned_model
+            # Always book real billed spend/tokens from rejected completions!
+            outcome.book(exc.accounting or {}, default_source="error_zero")
+    elif ctx.driver == "cli":
+        assert ctx.cli_template is not None
+        ok, out = _run_cli_stage(
+            cli_template=ctx.cli_template,
+            model_id=spec.model_id,
+            instruction_path=instruction_path,
+            workspace=workspace,
+            timeout_sec=ctx.stage_timeout_sec,
+        )
+        if not ok:
+            outcome.fail("CLI_ERROR", sanitize_public_error(out or "cli_stage_failed"))
+    return outcome
+
+
+def _default_swarm_worker(
+    *,
+    worker: SwarmWorker,
+    ctx: _DriverContext,
+    stage: Mapping[str, Any],
+    spec: ModelSpec,
+    suite_dir: Path,
+    instruction_path: Path,
+    protected_globs: Sequence[str],
+    remaining_budget_usd: float | None,
+) -> _StageOutcome | None:
+    return _run_driver_stage(
+        ctx,
+        stage=stage,
+        spec=spec,
+        suite_dir=suite_dir,
+        workspace=worker.path,
+        instruction_path=instruction_path,
+        protected_globs=protected_globs,
+        remaining_budget_usd=remaining_budget_usd,
+        worker_checkout=True,
+    )
+
+
+_run_swarm_worker = _default_swarm_worker
+
+
+class _FanoutBudgetGate:
+    """Hold a capped paid fan-out to one request at a time, each under an equal share of the budget.
+
+    The provider has no per-request spend ceiling, so the relay bounds a request itself and checks the
+    bill before it sends the next one. Dispatch stops as soon as a bill is above its share or unknown.
+    """
+
+    def __init__(self, ceiling_usd: float) -> None:
+        self.ceiling_usd = ceiling_usd
+        self.halt_reason: str | None = None
+
+    def refusal(self) -> _StageOutcome | None:
+        """Return the outcome for a worker that must not be dispatched, or None when it may run."""
+        if self.halt_reason is None:
+            return None
+        outcome = _StageOutcome(cost_source="budget_halted", accounting_complete=False, budget_halted=True)
+        outcome.fail("BUDGET_EXCEEDED", self.halt_reason)
+        return outcome
+
+    def settle(self, outcome: _StageOutcome | None) -> None:
+        if outcome is None or outcome.cost_usd is None:
+            self.halt_reason = (
+                "An earlier worker's bill is unknown, so the budget cap can no longer be enforced. "
+                "Refusing to send another paid request."
+            )
+        elif float(outcome.cost_usd) > self.ceiling_usd + 1e-9:
+            self.halt_reason = (
+                f"An earlier worker was billed ${float(outcome.cost_usd):.6f}, above its "
+                f"${self.ceiling_usd:.6f} share of the budget cap. Refusing to send another paid request."
+            )
+
+
+def _fanout_worker_count(stage: Mapping[str, Any]) -> int:
+    """Return how many parallel workers a stage declares, or 1 for an ordinary stage."""
+    raw = stage.get("parallel_workers")
+    if raw is not None and (isinstance(raw, bool) or not isinstance(raw, int) or not 1 <= raw <= MAX_PARALLEL_WORKERS):
+        raise ValueError(
+            f"Stage `{stage.get('id')}` parallel_workers must be an integer in [1, {MAX_PARALLEL_WORKERS}], got {raw!r}."
+        )
+    declared = raw or 1
+    return max(2, declared) if stage.get("kind") == "swarm-fanout" else declared
+
+
+def _worker_instruction(stage_instruction: str, worker: SwarmWorker) -> str:
+    handoff_rule = (
+        "You own `HANDOFF.md`: update it for the whole stage."
+        if worker.index == 1
+        else "Worker 1 owns `HANDOFF.md`: leave it unchanged."
+    )
+    return (
+        f"{stage_instruction.rstrip()}\n\n"
+        f"[Swarm Worker {worker.index}/{worker.count} on branch {worker.branch}]\n"
+        f"{worker.count} workers run this stage at the same time in separate git worktrees that start from the "
+        "same commit. You cannot see the other workers' edits.\n"
+        f"Do only your share: number the stage requirements from 1 and take each requirement k where "
+        f"(k - 1) % {worker.count} == {worker.index - 1}. {handoff_rule}\n"
+        "Branches are merged with `git merge` in worker order. Edits by two workers to the same lines, or "
+        "different insertions at the same place in a file, are a merge conflict and fail the stage.\n"
+    )
+
+
+def _sum_known(values: Sequence[int | None]) -> int | None:
+    known = [int(v) for v in values if v is not None]
+    return sum(known) if known else None
+
+
+def _aggregate_worker_outcomes(outcomes: Sequence[_StageOutcome]) -> _StageOutcome:
+    """Sum worker billing into one leg; the leg is complete only when every worker is."""
+    costs = [float(o.cost_usd) for o in outcomes if o.cost_usd is not None]
+    millicents = [o.cost_millicents for o in outcomes]
+    sources = {o.cost_source for o in outcomes}
+    return _StageOutcome(
+        cost_usd=round(sum(costs), 6) if costs else None,
+        cost_millicents=sum(millicents) if all(m is not None for m in millicents) else None,
+        cost_source=sources.pop() if len(sources) == 1 else "mixed",
+        cost_complete=all(o.cost_complete for o in outcomes),
+        accounting_complete=all(o.accounting_complete for o in outcomes),
+        prompt_tokens=_sum_known([o.prompt_tokens for o in outcomes]),
+        completion_tokens=_sum_known([o.completion_tokens for o in outcomes]),
+        total_tokens=_sum_known([o.total_tokens for o in outcomes]),
+        budget_halted=any(o.budget_halted for o in outcomes),
+    )
+
+
+def _run_swarm_stage(
+    ctx: _DriverContext,
+    *,
+    stage: Mapping[str, Any],
+    stage_index: int,
+    requested_model: str,
+    spec: ModelSpec,
+    suite_dir: Path,
+    workspace: Path,
+    base_sha: str,
+    worker_count: int,
+    protected_globs: Sequence[str],
+    baseline_protected: Mapping[str, str],
+    remaining_budget_usd: float | None,
+) -> tuple[_StageOutcome, dict[str, Any]]:
+    """Fan a stage out to isolated worktrees, merge the branches in order, and remove every worktree."""
+    stage_instruction = (suite_dir / stage["instruction"]).read_text(encoding="utf-8")
+    worker_globs = [*protected_globs, *GIT_METADATA_GLOBS]
+    worker_budget = remaining_budget_usd / worker_count if remaining_budget_usd is not None else None
+    budget_gate = (
+        _FanoutBudgetGate(worker_budget)
+        if worker_budget is not None and ctx.driver in _LIVE_API_DRIVERS
+        else None
+    )
+
+    def run_worker(worker: SwarmWorker) -> _StageOutcome:
+        if budget_gate is not None:
+            refused = budget_gate.refusal()
+            if refused is not None:
+                return refused
+        outcome: _StageOutcome | None = None
+        try:
+            instruction_path = worker.path.parent / f"{worker.path.name}-instruction.md"
+            instruction_path.write_text(_worker_instruction(stage_instruction, worker), encoding="utf-8")
+            outcome = _run_swarm_worker(
+                worker=worker,
+                ctx=ctx,
+                stage=stage,
+                spec=spec,
+                suite_dir=suite_dir,
+                instruction_path=instruction_path,
+                protected_globs=worker_globs,
+                remaining_budget_usd=worker_budget,
+            ) or _unbilled_outcome(ctx.driver)
+            return outcome
+        finally:
+            if budget_gate is not None:
+                budget_gate.settle(outcome)
+
+    manager = SwarmWorktreeManager(
+        workspace,
+        base_sha=base_sha,
+        worker_count=worker_count,
+        stage_index=stage_index,
+        protected_globs=protected_globs,
+        baseline_protected=baseline_protected,
+    )
+    git_error: str | None = None
+    try:
+        with manager:
+            manager.run(run_worker, max_concurrency=1 if budget_gate is not None else None)
+            manager.merge()
+    except (OSError, SwarmGitError) as exc:
+        git_error = sanitize_public_error(f"swarm_git_error: {exc}")
+
+    telemetry = manager.telemetry()
+    outcomes: list[_StageOutcome] = []
+    for run, record in zip(manager.runs, telemetry["workers"]):
+        outcome = run.value
+        if outcome is None:
+            outcome = _unbilled_outcome(ctx.driver)
+        if run.error_code is not None:
+            outcome.fail(run.error_code, run.error or run.error_code)
+        outcomes.append(outcome)
+        identity = verify_leg_identity(
+            requested_model=requested_model,
+            resolved_model=spec.model_id,
+            returned_model=outcome.returned_model,
+            driver=ctx.driver,
+        )
+        record.update(
+            {
+                "ok": outcome.ok,
+                "identity": identity.to_dict(),
+                "cost_usd": outcome.cost_usd,
+                "cost_source": outcome.cost_source,
+                "accounting_complete": outcome.accounting_complete,
+                "prompt_tokens": outcome.prompt_tokens,
+                "completion_tokens": outcome.completion_tokens,
+                "total_tokens": outcome.total_tokens,
+                **({"error": outcome.error, "error_code": outcome.error_code} if outcome.error else {}),
+            }
+        )
+
+    leg = _aggregate_worker_outcomes(outcomes) if outcomes else _new_outcome(ctx.driver)
+    unverified = [
+        o.returned_model
+        for o, record in zip(outcomes, telemetry["workers"])
+        if not record["identity"]["identity_verified"]
+    ]
+    leg.returned_model = unverified[0] if unverified else (outcomes[0].returned_model if outcomes else None)
+    leg.protected_files_intact = all(run.protected_files_intact for run in manager.runs)
+
+    failed = next((pair for pair in zip(manager.runs, outcomes) if not pair[1].ok), None)
+    if manager.rollback_error is not None:
+        leg.fail(
+            "MERGE_ROLLBACK_FAILED",
+            sanitize_public_error(f"merge_rollback_failed: {manager.rollback_error}"),
+        )
+        leg.infrastructure_error = True
+    elif not manager.cleanup_deterministic:
+        leg.fail(
+            "WORKTREE_CLEANUP_FAILED",
+            sanitize_public_error(
+                f"worktree_cleanup_failed: {manager.cleanup_error or 'worker checkouts were not removed'}"
+            ),
+        )
+        leg.infrastructure_error = True
+    elif git_error is not None:
+        leg.fail("SWARM_GIT_ERROR", git_error)
+    elif manager.isolation_error is not None:
+        leg.fail("WORKTREE_ISOLATION_VIOLATION", manager.isolation_error)
+    elif failed is not None:
+        run, outcome = failed
+        leg.fail(
+            outcome.error_code or "WORKER_ERROR",
+            sanitize_public_error(f"worker {run.worker.index}/{run.worker.count}: {outcome.error}"),
+        )
+    elif manager.merge_conflicts:
+        leg.fail(
+            "MERGE_CONFLICT",
+            sanitize_public_error(f"MERGE_CONFLICT in {', '.join(manager.conflicted_files)}"),
+        )
+    return leg, telemetry
+
+
+@dataclass
+class _SwarmSummary:
+    """Fan-out totals for one trial or for the whole run."""
+
+    fanout_stages: int = 0
+    merge_conflicts: int = 0
+    semantic_merge_scores: list[float | None] = field(default_factory=list)
+    cleanup_deterministic: bool = True
+
+    def add_stage(self, telemetry: Mapping[str, Any]) -> None:
+        self.fanout_stages += 1
+        self.merge_conflicts += telemetry["merge_conflicts"]
+        self.semantic_merge_scores.append(telemetry["semantic_merge_score"])
+        self.cleanup_deterministic = self.cleanup_deterministic and telemetry["cleanup_deterministic"]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "swarm_fanout_stages": self.fanout_stages,
+            "merge_conflicts_total": self.merge_conflicts,
+            "semantic_merge_scores": list(self.semantic_merge_scores),
+            "cleanup_deterministic": self.cleanup_deterministic,
+        }
+
+
 def run_evaluation(
     *,
     suite_selectors: Sequence[str] = (),
@@ -226,16 +728,24 @@ def run_evaluation(
             raise ValueError(f"max_budget_usd must be a finite positive number, got {max_budget_usd!r}.")
     if driver == "openrouter" and not (api_key or os.environ.get("OPENROUTER_API_KEY")):
         raise ValueError("OPENROUTER_API_KEY (or --api-key) is required for `--driver openrouter`.")
-    if driver == "cli" and not cli_template:
-        raise ValueError("--cli-template is required for `--driver cli`.")
-    if topology == "swarm_worktree":
-        raise NotImplementedError(
-            "Isolated git-worktree swarm fan-out execution is not enabled in the single-process CLI driver yet; "
-            "use `--topology sequential` so reported topology matches observed execution."
+    if driver == "cli":
+        if not cli_template:
+            raise ValueError("--cli-template is required for `--driver cli`.")
+        _render_cli_args(
+            cli_template, model_id="model", workspace=Path("workspace"), instruction_path=Path("instruction.md")
         )
+    if topology not in {"sequential", "swarm_worktree"}:
+        raise ValueError(f"Unsupported topology: {topology!r}")
+    swarm_mode = topology == "swarm_worktree"
+    if swarm_mode:
+        verify_git_worktree_support()
 
     canonical_public = discover_suites(extra_dir=None)
     selected = select_suites(suite_selectors, extra_dir=extra_dir)
+    if swarm_mode:
+        for meta in selected:
+            for st in meta["stages"]:
+                _fanout_worker_count(st)
     tasks_expected = len(canonical_public)
     trials_expected = tasks_expected * max(trials, 3)
 
@@ -273,6 +783,20 @@ def run_evaluation(
         )
         preflight_checked = True
 
+    driver_ctx = _DriverContext(
+        driver=driver,
+        sandbox=sandbox,
+        topology=topology,
+        stage_timeout_sec=eff_stage_timeout,
+        cli_template=cli_template,
+        base_url=base_url,
+        api_base_url=api_base_url,
+        api_key=api_key,
+        openrouter_api_key=resolved_api_key,
+        catalog=catalog_preflight,
+    )
+    run_swarm = _SwarmSummary()
+
     task_results: list[dict[str, Any]] = []
     all_identities_verified = True
     all_stages_executed_ok = True
@@ -300,20 +824,22 @@ def run_evaluation(
                 shutil.copytree(suite_dir / "environment" / "workspace", ws)
                 _ensure_posix_readable(ws)
 
-                if topology == "swarm_worktree":
-                    _verify_git_worktree_support(ws)
+                if swarm_mode:
+                    init_trial_repo(ws)
+                trial_swarm = _SwarmSummary()
 
                 baseline_protected = _hash_protected_files(ws, meta["protected_globs"])
                 leg_records: list[dict[str, Any]] = []
                 trial_cost = 0.0
                 trial_protected_ok = True
                 trial_ws_tainted = False
+                trial_infra_error = False
                 trial_completed = True
                 trial_error: str | None = None
                 last_grade: dict[str, Any] | None = None
 
                 for st_idx, (st, spec) in enumerate(zip(meta["stages"], resolved_specs)):
-                    if trial_ws_tainted:
+                    if trial_ws_tainted or trial_infra_error:
                         trial_completed = False
                         break
                     if st.get("inject_dir"):
@@ -322,148 +848,93 @@ def run_evaluation(
                             baseline_protected.setdefault(p_rel, p_hash)
 
                     leg_t0 = time.monotonic()
-                    returned_model: str | None = None
-                    leg_cost: float | None = 0.0
-                    leg_cost_millicents: int | None = 0 if driver in {"oracle", "nop"} else None
-                    leg_cost_source = "calibration_zero" if driver in {"oracle", "nop"} else "cli_untracked"
-                    leg_accounting_ok = driver in {"oracle", "nop"}
-                    prompt_toks: int | None = None
-                    comp_toks: int | None = None
-                    tot_toks: int | None = None
-                    stage_ok = True
-                    stage_error: str | None = None
-                    stage_error_code: str | None = None
+                    remaining = max(0.0, max_budget_usd - cumulative_spend_usd) if max_budget_usd is not None else None
+                    fanout_workers = _fanout_worker_count(st) if swarm_mode else 1
+                    swarm_record: dict[str, Any] | None = None
+                    stage_base_sha: str | None = None
+                    stage_git_error: str | None = None
+                    if swarm_mode:
+                        try:
+                            stage_base_sha = commit_stage_state(ws, f"relay: before stage {st['id']}")
+                        except (OSError, SwarmGitError) as exc:
+                            stage_git_error = sanitize_public_error(f"swarm_git_error: {exc}")
 
-                    if driver == "oracle":
-                        ok, out = _run_solve_script(
-                            suite_dir / st["solution"], ws, suite_root=suite_dir, sandbox=sandbox
+                    if stage_git_error is not None:
+                        outcome = _new_outcome(driver)
+                        outcome.fail("SWARM_GIT_ERROR", stage_git_error)
+                    elif driver in _LIVE_API_DRIVERS and (
+                        budget_exhausted or (remaining is not None and remaining <= 0.0)
+                    ):
+                        outcome = _StageOutcome(
+                            cost_source="budget_halted", accounting_complete=False, budget_halted=True
                         )
-                        if not ok:
-                            stage_ok = False
-                            stage_error = sanitize_public_error(out or "oracle_solve_failed")
-                            stage_error_code = "SOLVE_ERROR"
-                            all_stages_executed_ok = False
-                            if "WORKSPACE_SAFETY_VIOLATION" in out:
-                                trial_ws_tainted = True
-                    elif driver == "nop":
-                        pass
-                    elif driver in {"openrouter", "openai-compat"}:
-                        remaining = (
-                            max(0.0, max_budget_usd - cumulative_spend_usd) if max_budget_usd is not None else None
+                        outcome.fail(
+                            "BUDGET_EXCEEDED",
+                            f"Budget cap exhausted (spend=${cumulative_spend_usd:.6f}, max_budget_usd=${max_budget_usd:.6f})."
+                            if max_budget_usd is not None
+                            else "Budget cap exhausted.",
                         )
-                        if budget_exhausted or (remaining is not None and remaining <= 0.0):
-                            budget_exhausted = True
-                            trial_completed = False
-                            stage_ok = False
-                            stage_error = (
-                                f"Budget cap exhausted (spend=${cumulative_spend_usd:.6f}, max_budget_usd=${max_budget_usd:.6f})."
-                                if max_budget_usd is not None
-                                else "Budget cap exhausted."
-                            )
-                            stage_error_code = "BUDGET_EXCEEDED"
-                            all_stages_executed_ok = False
-                            leg_cost = 0.0
-                            leg_cost_source = "budget_halted"
-                            leg_accounting_ok = False
-                        else:
-                            inst_txt = (suite_dir / st["instruction"]).read_text(encoding="utf-8")
-                            try:
-                                if driver == "openai-compat":
-                                    assert base_url
-                                    raw_res = openai_compat.run_stage(
-                                        base_url, spec.model_id, inst_txt, ws, meta["protected_globs"], api_key
-                                    )
-                                elif _run_openrouter_stage is _default_openrouter_stage:
-                                    raw_res = _run_openrouter_stage(
-                                        model_id=spec.model_id,
-                                        instruction_text=inst_txt,
-                                        workspace=ws,
-                                        api_key=resolved_api_key,
-                                        base_url=api_base_url,
-                                        protected_globs=meta["protected_globs"],
-                                        catalog_entry=catalog_preflight.get(spec.model_id),
-                                        remaining_budget_usd=remaining,
-                                    )
-                                else:
-                                    raw_res = _run_openrouter_stage(
-                                        model_id=spec.model_id,
-                                        instruction_text=inst_txt,
-                                        workspace=ws,
-                                        api_key=resolved_api_key,
-                                        base_url=api_base_url,
-                                    )
-                                or_res = _normalize_openrouter_return(raw_res)
-                                returned_model = or_res.get("returned_model")
-                                leg_cost = or_res.get("cost_usd")
-                                leg_cost_millicents = _known_millicents(or_res.get("cost_millicents"))
-                                leg_cost_source = str(or_res.get("cost_source") or "unknown")
-                                leg_accounting_ok = bool(or_res.get("accounting_complete", False))
-                                prompt_toks = or_res.get("prompt_tokens")
-                                comp_toks = or_res.get("completion_tokens")
-                                tot_toks = or_res.get("total_tokens")
-                                if prompt_toks is not None:
-                                    total_prompt_tokens += int(prompt_toks)
-                                if comp_toks is not None:
-                                    total_completion_tokens += int(comp_toks)
-                                if leg_cost is not None:
-                                    cumulative_spend_usd += float(leg_cost)
-                                    if max_budget_usd is not None and cumulative_spend_usd >= max_budget_usd:
-                                        budget_exhausted = True
-                                elif max_budget_usd is not None:
-                                    # Refuse further paid calls under a hard cap when provider omitted cost/usage
-                                    budget_exhausted = True
-                            except OpenRouterError as exc:
-                                stage_ok = False
-                                stage_error = sanitize_public_error(str(exc))
-                                stage_error_code = exc.error_code
-                                all_stages_executed_ok = False
-                                if exc.error_code == "BUDGET_EXCEEDED":
-                                    budget_exhausted = True
-                                    trial_completed = False
-                                # Always book real billed spend/tokens from rejected completions!
-                                acc = exc.accounting or {}
-                                returned_model = exc.returned_model
-                                leg_cost = acc.get("cost_usd")
-                                leg_cost_millicents = _known_millicents(acc.get("cost_millicents"))
-                                leg_cost_source = str(acc.get("cost_source") or "error_zero")
-                                leg_accounting_ok = bool(acc.get("accounting_complete", False))
-                                prompt_toks = acc.get("prompt_tokens")
-                                comp_toks = acc.get("completion_tokens")
-                                tot_toks = acc.get("total_tokens")
-                                if prompt_toks is not None:
-                                    total_prompt_tokens += int(prompt_toks)
-                                if comp_toks is not None:
-                                    total_completion_tokens += int(comp_toks)
-                                if leg_cost is not None:
-                                    cumulative_spend_usd += float(leg_cost)
-                                    if max_budget_usd is not None and cumulative_spend_usd >= max_budget_usd:
-                                        budget_exhausted = True
-                                elif max_budget_usd is not None:
-                                    # Refuse further paid calls under a hard cap when provider omitted cost/usage
-                                    budget_exhausted = True
-                    elif driver == "cli":
-                        assert cli_template is not None
-                        ok, out = _run_cli_stage(
-                            cli_template=cli_template,
-                            model_id=spec.model_id,
-                            instruction_path=suite_dir / st["instruction"],
+                    elif fanout_workers >= 2:
+                        assert stage_base_sha is not None
+                        outcome, swarm_record = _run_swarm_stage(
+                            driver_ctx,
+                            stage=st,
+                            stage_index=st_idx,
+                            requested_model=stage_models[st_idx],
+                            spec=spec,
+                            suite_dir=suite_dir,
                             workspace=ws,
-                            timeout_sec=eff_stage_timeout,
+                            base_sha=stage_base_sha,
+                            worker_count=fanout_workers,
+                            protected_globs=meta["protected_globs"],
+                            baseline_protected=baseline_protected,
+                            remaining_budget_usd=remaining,
                         )
-                        if not ok:
-                            stage_ok = False
-                            stage_error = sanitize_public_error(out or "cli_stage_failed")
-                            stage_error_code = "CLI_ERROR"
-                            all_stages_executed_ok = False
-                        returned_model = None
+                    else:
+                        outcome = _run_driver_stage(
+                            driver_ctx,
+                            stage=st,
+                            spec=spec,
+                            suite_dir=suite_dir,
+                            workspace=ws,
+                            instruction_path=suite_dir / st["instruction"],
+                            protected_globs=(
+                                [*meta["protected_globs"], *GIT_METADATA_GLOBS]
+                                if swarm_mode
+                                else meta["protected_globs"]
+                            ),
+                            remaining_budget_usd=remaining,
+                        )
 
-                    if not leg_accounting_ok:
+                    stage_ok = outcome.ok
+                    stage_error = outcome.error
+                    stage_error_code = outcome.error_code
+                    if not stage_ok:
+                        all_stages_executed_ok = False
+                    if outcome.workspace_tainted:
+                        trial_ws_tainted = True
+                    if outcome.infrastructure_error:
+                        trial_infra_error = True
+                    if outcome.budget_halted:
+                        budget_exhausted = True
+                        trial_completed = False
+                    total_prompt_tokens += int(outcome.prompt_tokens or 0)
+                    total_completion_tokens += int(outcome.completion_tokens or 0)
+                    cumulative_spend_usd += float(outcome.cost_usd or 0.0)
+                    if max_budget_usd is not None and (
+                        cumulative_spend_usd >= max_budget_usd or not outcome.cost_complete
+                    ):
+                        # Refuse further paid calls under a hard cap when provider omitted cost/usage
+                        budget_exhausted = True
+                    if not outcome.accounting_complete:
                         all_accounting_complete = False
 
-                    stage_protected_ok = True
+                    stage_protected_ok = outcome.protected_files_intact
                     try:
                         validate_directory_tree(ws, label=f"eval workspace {meta['slug']}", ignore_cache=True)
-                    except ValueError as exc:
+                        if swarm_mode:
+                            reject_git_metadata(ws)
+                    except (ValueError, SwarmGitError) as exc:
                         stage_protected_ok = False
                         trial_ws_tainted = True
                         stage_ok = False
@@ -487,20 +958,20 @@ def run_evaluation(
                     identity = verify_leg_identity(
                         requested_model=stage_models[st_idx],
                         resolved_model=spec.model_id,
-                        returned_model=returned_model,
+                        returned_model=outcome.returned_model,
                         driver=driver,
                     )
                     if not identity.identity_verified:
                         all_identities_verified = False
 
-                    if trial_ws_tainted:
+                    if trial_ws_tainted or trial_infra_error:
                         grade = {
                             "score": None,
                             "passed_tests": 0,
                             "total_tests": 0,
                             "all_passed": False,
                             "harness_ok": False,
-                            "status": STATUS_INVALID_RESULT,
+                            "status": STATUS_INVALID_RESULT if trial_ws_tainted else STATUS_INFRASTRUCTURE_ERROR,
                         }
                         ho_score = 0
                         ho_bytes = 0
@@ -543,7 +1014,13 @@ def run_evaluation(
                     if not grader_ok:
                         all_stages_executed_ok = False
 
-                    numeric_leg_cost = float(leg_cost) if leg_cost is not None else 0.0
+                    if swarm_record is not None:
+                        if swarm_record["text_merge_clean"] and stage_protected_ok and not trial_ws_tainted:
+                            swarm_record["semantic_merge_score"] = grade["score"] if grader_ok else None
+                        trial_swarm.add_stage(swarm_record)
+                        run_swarm.add_stage(swarm_record)
+
+                    numeric_leg_cost = float(outcome.cost_usd) if outcome.cost_usd is not None else 0.0
                     trial_cost += numeric_leg_cost
                     if stage_error and not trial_error:
                         trial_error = stage_error
@@ -568,13 +1045,14 @@ def run_evaluation(
                             "handoff_doc_score": ho_score,
                             "handoff_bytes": ho_bytes,
                             "cost_usd": round(numeric_leg_cost, 6),
-                            **({} if leg_cost_millicents is None else {"cost_millicents": leg_cost_millicents}),
-                            "cost_source": leg_cost_source,
-                            "accounting_complete": leg_accounting_ok,
-                            "prompt_tokens": prompt_toks,
-                            "completion_tokens": comp_toks,
-                            "total_tokens": tot_toks,
+                            **({} if outcome.cost_millicents is None else {"cost_millicents": outcome.cost_millicents}),
+                            "cost_source": outcome.cost_source,
+                            "accounting_complete": outcome.accounting_complete,
+                            "prompt_tokens": outcome.prompt_tokens,
+                            "completion_tokens": outcome.completion_tokens,
+                            "total_tokens": outcome.total_tokens,
                             **_leg_duration_fields(time.monotonic() - leg_t0),
+                            **({"swarm": swarm_record} if swarm_record is not None else {}),
                             **({"error": stage_error, "error_code": stage_error_code} if stage_error else {}),
                         }
                     )
@@ -615,6 +1093,7 @@ def run_evaluation(
                     "cost_usd": round(trial_cost, 6),
                     "duration_sec": round(time.monotonic() - t0, 3),
                     "legs": leg_records,
+                    **(trial_swarm.to_dict() if swarm_mode else {}),
                 }
                 if trial_error:
                     trial_rec["error"] = sanitize_public_error(trial_error)
@@ -698,7 +1177,7 @@ def run_evaluation(
         "driver_actual": driver,
         "worker_sandbox": observed_worker_sandbox,
         "grader_sandbox": sandbox,
-        "topology_actual": "sequential",
+        "topology_actual": topology,
         "hard_context_reset": True,
         "stage_timeout_sec": eff_stage_timeout,
         "all_packaged_suites": all_packaged_suites,
@@ -714,6 +1193,7 @@ def run_evaluation(
         "total_completion_tokens": total_completion_tokens,
         "provenance": provenance,
         "leaderboard_eligible": leaderboard_eligible,
+        **(run_swarm.to_dict() if swarm_mode else {}),
     }
     seal_payload = {
         "spec_version": RELAY_SPEC_VERSION,

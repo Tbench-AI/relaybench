@@ -314,6 +314,7 @@ def _discover_expected_tests_ast(test_file: Path) -> list[str] | None:
 
 
 def _hash_protected_files(workspace: Path, protected_globs: Sequence[str]) -> dict[str, str]:
+    """Hash every protected file, leaving out the root `.git` entry whether it is a directory or a pointer file."""
     hashes: dict[str, str] = {}
     if not protected_globs:
         return hashes
@@ -322,6 +323,8 @@ def _hash_protected_files(workspace: Path, protected_globs: Sequence[str]) -> di
         dirnames[:] = [d for d in dirnames if d not in {".git", "__pycache__", ".pytest_cache"}]
         rel_dir = Path(dp).relative_to(resolved).as_posix()
         for fn in filenames:
+            if rel_dir == "." and fn == ".git":
+                continue
             rel = f"{rel_dir}/{fn}" if rel_dir != "." else fn
             if any(matches_protected_glob(rel, pat) for pat in protected_globs):
                 fp = Path(dp) / fn
@@ -385,6 +388,7 @@ def _run_solve_script(
     sandbox: str = "local",
     worker_image: str = "tbench-relay-worker:0.2",
     timeout_sec: float = 90.0,
+    ignore_git: bool = False,
 ) -> tuple[bool, str]:
     container_name: str | None = None
     if sandbox == "docker":
@@ -448,7 +452,7 @@ def _run_solve_script(
         if container_name:
             _docker_force_remove(container_name)
         try:
-            validate_directory_tree(workspace, label="worker workspace", ignore_cache=True)
+            validate_directory_tree(workspace, label="worker workspace", ignore_cache=True, ignore_git=ignore_git)
         except ValueError as exc:
             return False, f"WORKSPACE_SAFETY_VIOLATION: {exc}"
         return False, f"TIMEOUT after {timeout_sec}s"
@@ -457,7 +461,7 @@ def _run_solve_script(
 
     out = (_coerce_text(proc.stdout) + "\n" + _coerce_text(proc.stderr)).strip()
     try:
-        validate_directory_tree(workspace, label="worker workspace", ignore_cache=True)
+        validate_directory_tree(workspace, label="worker workspace", ignore_cache=True, ignore_git=ignore_git)
     except ValueError as exc:
         return False, f"WORKSPACE_SAFETY_VIOLATION: {exc}"
     if proc.returncode != 0:

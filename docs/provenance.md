@@ -26,10 +26,27 @@ Every `relaybench eval` output records an explicit execution contract:
 - `driver_actual`: `"oracle" | "nop" | "openrouter" | "openai-compat" | "cli"`
 - `worker_sandbox`: `"local" | "docker" | "host" | "openrouter_api" | "openai_compat_api"` (`host` for CLI harnesses, `openrouter_api` for remote API driver)
 - `grader_sandbox`: `"local" | "docker"`
+- `topology_actual`: `"sequential" | "swarm_worktree"`, the topology requested for the run. In `swarm_worktree` runs, `swarm_fanout_stages` counts the stages that really fanned out, and `merge_conflicts_total`, `semantic_merge_scores` and `cleanup_deterministic` are recorded next to it.
 - `provenance`: `"calibration"` for oracle/nop runs, `"live_verified"` ONLY for full-coverage Docker-isolated live API runs with 100% verified model identities, and `"unverified_local"` otherwise.
 - `leaderboard_eligible`: `true` strictly when `provenance == "live_verified"`.
 - `hard_context_reset`: `true` (every stage runs with a fresh context and only `/workspace` + `HANDOFF.md` survive between shifts).
 - `stage_timeout_sec`: configured per-leg wall-clock limit (default `300.0`; pass `--stage-timeout 3600` for 1-hour long-horizon shifts).
+
+A fan-out leg's `accounting_complete` and `identity_verified` are `true` only when they are true for every worker.
+
+### Budget cap on a fan-out stage
+
+OpenRouter has no per-request spend ceiling, so two paid requests in flight at once could pass a cap that each one fits under alone. With `--max-budget-usd`, a paid fan-out stage therefore sends one request at a time, in worker order:
+
+- Each worker's ceiling is an equal share of the budget that remained when the stage started. Its `max_tokens` is set from that share and the catalog prices, and retries draw on the same share.
+- The relay reads each bill before it sends the next request. If a bill is above the worker's share, or the provider returned no cost, no further request is sent. The remaining workers fail with `BUDGET_EXCEEDED`, the leg fails, and `budget_exhausted` is `true`.
+- One request can still be billed above its share, because the bill only arrives with the response. That overshoot is limited to a single request. A second request is never added on top of it.
+
+Without `--max-budget-usd` the workers run at the same time. The `swarm` object records which happened in `worker_concurrency`: `1` for a capped paid stage, otherwise the worker count.
+
+### Fan-out infrastructure errors
+
+A merge that does not complete is rolled back to the last merged commit before anything is graded. If the rollback cannot be verified the leg fails with `MERGE_ROLLBACK_FAILED`. If a worker checkout, its git registration or its branch is still there after cleanup the leg fails with `WORKTREE_CLEANUP_FAILED`. In both cases the leg is not graded, its status is `INFRASTRUCTURE_ERROR`, the trial ends, and the run is never `live_verified`.
 
 ## Clean-Room Transcript Auditing
 
