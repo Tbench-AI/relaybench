@@ -19,6 +19,7 @@ from .contracts import (
 )
 from .eval import EVALUATION_DRIVERS, run_evaluation
 from .handoff import DEFAULT_HANDOFF_MAX_BYTES, HANDOFF_TEMPLATE, audit_handoff
+from .handoff_metrics import analyze_handoff_metrics, diff_handoffs
 from .magrpo import export_magrpo_jsonl
 from .models import MODEL_REGISTRY
 from .pr_comment import check_contracts, handoff_gate_passed, post_or_update_pr_comment, render_pr_comment
@@ -488,6 +489,53 @@ def _cmd_contract(args: argparse.Namespace) -> int:
     return 0 if res["passed"] else 1
 
 
+def _cmd_analyze_handoff(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve() if args.root else None
+    text = Path(args.path).read_text(encoding="utf-8")
+    if args.diff:
+        other_text = Path(args.diff).read_text(encoding="utf-8")
+        res = diff_handoffs(
+            text,
+            other_text,
+            before_label=args.path,
+            after_label=args.diff,
+            root=root,
+        )
+        if args.format == "json":
+            _emit_output(json.dumps(res, indent=2), args.out)
+            return 0
+        lines = [
+            f"RELAYBENCH   Handoff diff ({args.path} -> {args.diff})",
+            f"  Score delta   : {res['score_delta']:+d} ({res['before']['static_score']} -> {res['after']['static_score']})",
+            f"  Size delta    : {res['bytes_delta']:+d} B ({res['before']['bytes']} -> {res['after']['bytes']} B)",
+            f"  Tokens delta  : {res['tokens_delta']:+d} ({res['before']['estimated_tokens']} -> {res['after']['estimated_tokens']})",
+        ]
+        if res["added_sections"]:
+            lines.append(f"  Added sections: {', '.join(res['added_sections'])}")
+        if res["removed_sections"]:
+            lines.append(f"  Removed secs  : {', '.join(res['removed_sections'])}")
+        if res["unified_diff"]:
+            lines.append("")
+            lines.append(res["unified_diff"].rstrip())
+        _emit_output("\n".join(lines) + "\n", args.out)
+        return 0
+
+    metrics = analyze_handoff_metrics(text, root=root, max_bytes=args.max_bytes)
+    if args.format == "json":
+        _emit_output(json.dumps(metrics, indent=2), args.out)
+        return 0
+    lines = [
+        f"RELAYBENCH   Handoff analysis: {args.path}",
+        f"  Static score     : {metrics['static_score']}/100",
+        f"  Size / Budget    : {metrics['bytes']} / {metrics['max_bytes']} B ({metrics['budget_utilization_pct']}%)",
+        f"  Estimated tokens : ~{metrics['estimated_tokens']} tokens",
+        f"  Grounding density: {metrics['grounding_density']} code refs/line ({metrics['code_references']} total)",
+        f"  Sections         : {len(metrics['sections'])}",
+    ]
+    _emit_output("\n".join(lines) + "\n", args.out)
+    return 0
+
+
 def _cmd_audit(args: argparse.Namespace) -> int:
     res = audit_transcript(
         Path(args.path),
@@ -686,6 +734,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_au.add_argument("--format", choices=["terminal", "json"], default="terminal")
     p_au.add_argument("--out", help="Optional output file path.")
     p_au.set_defaults(func=_cmd_audit)
+
+    p_ah = sub.add_parser("analyze-handoff", help="Analyze HANDOFF.md token efficiency, section density, and cross-shift diffs.")
+    p_ah.add_argument("path", help="Path to HANDOFF.md file.")
+    p_ah.add_argument("--diff", help="Optional second HANDOFF.md to compute cross-shift quality/token diff.")
+    p_ah.add_argument("--root", help="Optional workspace root for file-path grounding checks.")
+    p_ah.add_argument("--max-bytes", type=int, default=DEFAULT_HANDOFF_MAX_BYTES)
+    p_ah.add_argument("--format", choices=["terminal", "json"], default="terminal")
+    p_ah.add_argument("--out", help="Optional output file path.")
+    p_ah.set_defaults(func=_cmd_analyze_handoff)
 
     return parser
 
