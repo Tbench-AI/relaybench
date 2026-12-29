@@ -1,0 +1,247 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Validate release artifacts without publishing
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-python:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+      - name: Require dry run for manual dispatch
+        if: github.event_name == 'workflow_dispatch' && !inputs.dry_run
+        run: |
+          echo "::error::Set dry_run to true for manual runs. Push a version tag to publish."
+          exit 1
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check tag against project version
+        id: version
+        if: github.event_name == 'push'
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os
+          import re
+          import tomllib
+          from pathlib import Path
+
+          with Path("pyproject.toml").open("rb") as config:
+              version = tomllib.load(config)["project"]["version"]
+          tag = os.environ["GITHUB_REF_NAME"]
+          number = r"(?:0|[1-9][0-9]*)"
+          release = re.fullmatch(
+              rf"v{number}\.{number}\.{number}(?P<prerelease>(?:a|b|rc){number})?", tag
+          )
+          if release is None or tag != f"v{version}":
+              raise SystemExit(f"Release tag {tag!r} must match project version v{version} (vX.Y.Z or vX.Y.ZrcN, aN, bN).")
+          prerelease = str(release["prerelease"] is not None).lower()
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+              print(f"prerelease={prerelease}", file=output)
+          PY
+
+      - name: Build and check Python distributions
+        run: |
+          set -euo pipefail
+          python -m pip install build "twine>=6.1"
+          python -m build --sdist --wheel
+          python -m twine check --strict dist/*
+
+      - name: Smoke test installed wheel outside the checkout
+        run: |
+          set -euo pipefail
+          wheel=( "${GITHUB_WORKSPACE}"/dist/*.whl )
+          smoke_dir="$(mktemp -d "${RUNNER_TEMP}/relaybench-smoke.XXXXXX")"
+          trap 'rm -rf "$smoke_dir"' EXIT
+          cd "$smoke_dir"
+          unset PYTHONPATH PYTHONHOME
+          python -m venv venv
+          venv/bin/python -m pip install --no-deps "${wheel[@]}"
+          venv/bin/relaybench --help
+          venv/bin/relaybench suites
+          venv/bin/relaybench verify --all
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-dist
+          path: dist/
+          if-no-files-found: error
+
+  publish-pypi:
+    needs: [build-python]
+    if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: pypi
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: python-dist
+          path: dist/
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/*
+      - uses: pypa/gh-action-pypi-publish@release/v1
+
+  # Job permissions are static. Keep dispatch builds outside the publishing job.
+  check-docker:
+    needs: [build-python]
+    if: github.event_name == 'workflow_dispatch' && inputs.dry_run
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        dockerfile: [docker/worker.Dockerfile, docker/grader.Dockerfile]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
+      - uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64
+          push: false
+
+  publish-docker:
+    needs: [build-python]
+    if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: relay-worker
+            dockerfile: docker/worker.Dockerfile
+          - image: relay-grader
+            dockerfile: docker/grader.Dockerfile
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set lowercase GHCR image name
+        id: image
+        env:
+          IMAGE_NAME: ${{ matrix.image }}
+        run: |
+          set -euo pipefail
+          printf 'name=ghcr.io/%s/%s\n' "${GITHUB_REPOSITORY_OWNER,,}" "$IMAGE_NAME" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-qemu-action@29109295f81e9208d7d86ff1c6c12d2833863392 # v3.6.0
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
+      - uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3.4.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - uses: docker/metadata-action@902fa8ec7d6ecbf8d84d538b9b233a880e428804 # v5.7.0
+        id: metadata
+        with:
+          images: ${{ steps.image.outputs.name }}
+          flavor: latest=auto
+          tags: |
+            type=semver,pattern=v{{version}},enable=${{ needs.build-python.outputs.prerelease == 'false' }}
+            type=pep440,pattern={{raw}},enable=${{ needs.build-python.outputs.prerelease == 'true' }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.licenses=LicenseRef-Apache-2.0-NC
+      - uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        id: build
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.metadata.outputs.tags }}
+          labels: ${{ steps.metadata.outputs.labels }}
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Sign published digest with Cosign
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          cosign sign --yes "${IMAGE}@${DIGEST}"
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ steps.image.outputs.name }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+  homebrew-formula:
+    needs: [build-python]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: python-dist
+          path: dist/
+      - name: Render formula from the built sdist
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import hashlib
+          from pathlib import Path
+          from string import Template
+
+          sdists = list(Path("dist").glob("*.tar.gz"))
+          if len(sdists) != 1:
+              raise SystemExit(f"Expected one sdist, found {len(sdists)}")
+          sdist = sdists[0]
+          distribution, _ = sdist.name.removesuffix(".tar.gz").rsplit("-", 1)
+          project = distribution.replace("_", "-")
+          with sdist.open("rb") as source:
+              sha256 = hashlib.file_digest(source, "sha256").hexdigest()
+          template = Path("packaging/homebrew/relaybench.rb.tmpl").read_text(encoding="utf-8")
+          formula = Template(template).substitute(
+              sha256=sha256,
+              url=f"https://files.pythonhosted.org/packages/source/{project[0]}/{project}/{sdist.name}",
+          )
+          Path("relaybench.rb").write_text(formula, encoding="utf-8")
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: homebrew-formula
+          path: relaybench.rb
+          if-no-files-found: error

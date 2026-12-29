@@ -38,6 +38,10 @@ the same cost. The second chart counts trials that kept full credit through each
 leg. It shows where trials lost credit. Measuring the effect of removing a leg requires
 a separate run. Incomplete cost tracking hides the cost plot.
 
+**Upcoming release channels.** The first published `v*` tag will enable
+PyPI packages and signed GHCR images, with a formula for the Homebrew tap.
+See the [release runbook](docs/releasing.md).
+
 Example `relaybench handoff score` output:
 
 ```text
