@@ -17,6 +17,11 @@ from .contracts import (
     parse_contract_file,
     verify_contract_runtime,
 )
+from .contracts.graph import (
+    build_contract_graph,
+    render_contract_graph_dot,
+    render_contract_graph_mermaid,
+)
 from .eval import EVALUATION_DRIVERS, run_evaluation
 from .handoff import DEFAULT_HANDOFF_MAX_BYTES, HANDOFF_TEMPLATE, audit_handoff
 from .magrpo import export_magrpo_jsonl
@@ -488,6 +493,18 @@ def _cmd_contract(args: argparse.Namespace) -> int:
     return 0 if res["passed"] else 1
 
 
+def _cmd_contract_graph(args: argparse.Namespace) -> int:
+    paths = [Path(p) for p in args.path]
+    graph = build_contract_graph(paths, engine=args.engine)
+    if args.format == "json":
+        _emit_output(json.dumps(graph, indent=2), args.out)
+    elif args.format == "dot":
+        _emit_output(render_contract_graph_dot(graph), args.out)
+    else:
+        _emit_output(render_contract_graph_mermaid(graph), args.out)
+    return 0 if (graph["all_contracts_ok"] and not graph["has_cycles"]) else 1
+
+
 def _cmd_audit(args: argparse.Namespace) -> int:
     res = audit_transcript(
         Path(args.path),
@@ -677,6 +694,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_cv.add_argument("--format", choices=["terminal", "json"], default="terminal")
     p_cv.add_argument("--out", help="Optional output file path.")
     p_cv.set_defaults(func=_cmd_contract)
+
+    p_cg = ct_sub.add_parser("graph", help="Export a multi-agent .relay contract dependency graph (Mermaid, DOT, or JSON) with cycle detection.")
+    p_cg.add_argument("path", nargs="+", help="Path(s) to .relay contract file(s).")
+    p_cg.add_argument("--engine", choices=["stdlib", "z3"], default="stdlib")
+    p_cg.add_argument("--format", choices=["mermaid", "dot", "json"], default="mermaid")
+    p_cg.add_argument("--out", help="Optional output file path.")
+    p_cg.set_defaults(func=_cmd_contract_graph)
 
     p_au = sub.add_parser("audit", help="Audit a JSONL agent transcript for clean-room evaluation violations.")
     p_au.add_argument("path", help="Path to JSONL agent transcript.")
