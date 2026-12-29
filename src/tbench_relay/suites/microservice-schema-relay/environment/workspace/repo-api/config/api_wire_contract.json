@@ -1,0 +1,8 @@
+{
+  "contract_id": "wire-envelope-contract-2026",
+  "hmac_key_id": "k1-hmac-sha256",
+  "signing_secret": "demo-local-wire-signing-key-2026",
+  "allowed_currencies": ["USD", "EUR", "GBP"],
+  "supported_versions": [1, 2],
+  "num_shards": 8
+}

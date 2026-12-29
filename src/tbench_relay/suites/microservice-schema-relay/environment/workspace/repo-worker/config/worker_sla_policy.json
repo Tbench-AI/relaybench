@@ -1,0 +1,7 @@
+{
+  "policy_id": "worker-sla-2026",
+  "max_shards": 8,
+  "max_batch_size": 100,
+  "max_clock_skew_sec": 300,
+  "reject_schema_downgrade": true
+}

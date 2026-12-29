@@ -22,7 +22,7 @@ import subprocess
 import sys
 import tempfile
 import tokenize
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -314,7 +314,7 @@ def _discover_expected_tests_ast(test_file: Path) -> list[str] | None:
 
 
 def _hash_protected_files(workspace: Path, protected_globs: Sequence[str]) -> dict[str, str]:
-    """Hash every protected file, leaving out the root `.git` entry whether it is a directory or a pointer file."""
+    """Hash every protected file, leaving out `.git` directories and pointer files."""
     hashes: dict[str, str] = {}
     if not protected_globs:
         return hashes
@@ -323,7 +323,7 @@ def _hash_protected_files(workspace: Path, protected_globs: Sequence[str]) -> di
         dirnames[:] = [d for d in dirnames if d not in {".git", "__pycache__", ".pytest_cache"}]
         rel_dir = Path(dp).relative_to(resolved).as_posix()
         for fn in filenames:
-            if rel_dir == "." and fn == ".git":
+            if fn == ".git":
                 continue
             rel = f"{rel_dir}/{fn}" if rel_dir != "." else fn
             if any(matches_protected_glob(rel, pat) for pat in protected_globs):
@@ -333,6 +333,61 @@ def _hash_protected_files(workspace: Path, protected_globs: Sequence[str]) -> di
                 else:
                     hashes[rel] = hashlib.sha256(fp.read_bytes()).hexdigest()
     return hashes
+
+
+def _hash_multi_repo_protected_files(
+    workspace: Path,
+    repos: Sequence[Mapping[str, Any]],
+) -> dict[str, dict[str, str]]:
+    """Compute per-repo SHA-256 maps for isolated multi-repo protected globs."""
+    out: dict[str, dict[str, str]] = {}
+    for repo in repos:
+        rname = str(repo.get("name") or "")
+        rpath = str(repo.get("path") or rname)
+        rglobs = list(repo.get("protected_globs") or [])
+        repo_root = workspace / rpath
+        if repo_root.is_dir():
+            out[rname] = _hash_protected_files(repo_root, rglobs)
+        else:
+            out[rname] = {}
+    return out
+
+
+def _multi_repo_paths(meta: Mapping[str, Any]) -> list[str]:
+    if str(meta.get("topology") or "sequential") != "multi_repo":
+        return []
+    return [str(r.get("path") or r.get("name") or "") for r in (meta.get("repos") or ()) if isinstance(r, Mapping)]
+
+
+def _multi_repo_docker_mount_args(workspace: Path, repo_paths: Sequence[str], *, mode: str) -> list[str]:
+    args: list[str] = []
+    for rpath in repo_paths:
+        host_repo = (workspace / rpath).resolve()
+        if host_repo.is_dir():
+            args.extend(["-v", f"{host_repo}:/workspace/{rpath}:{mode}"])
+    return args
+
+
+def _init_isolated_repo_workdirs(workspace: Path, repo_paths: Sequence[str]) -> None:
+    """Initialize an isolated `.git` workdir inside each repo subdir when `git` is available."""
+    git_bin = shutil.which("git")
+    if not git_bin or not repo_paths:
+        return
+    env = _safe_local_env(extra={"GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0"})
+    for rpath in repo_paths:
+        rdir = workspace / rpath
+        if not rdir.is_dir() or (rdir / ".git").exists():
+            continue
+        subprocess.run(
+            [git_bin, "init", "-q"],
+            cwd=str(rdir),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+            check=False,
+        )
+        _ensure_posix_readable(rdir)
 
 
 def _copy_inject_dir(inject_dir: Path, workspace: Path) -> None:
@@ -389,6 +444,7 @@ def _run_solve_script(
     worker_image: str = "tbench-relay-worker:0.2",
     timeout_sec: float = 90.0,
     ignore_git: bool = False,
+    repo_paths: Sequence[str] = (),
 ) -> tuple[bool, str]:
     container_name: str | None = None
     if sandbox == "docker":
@@ -414,6 +470,7 @@ def _run_solve_script(
             "128",
             "-v",
             f"{workspace.resolve()}:/workspace:rw",
+            *_multi_repo_docker_mount_args(workspace, repo_paths, mode="rw"),
             "-v",
             f"{mount_root}:/suite:ro",
             "-w",
@@ -452,7 +509,13 @@ def _run_solve_script(
         if container_name:
             _docker_force_remove(container_name)
         try:
-            validate_directory_tree(workspace, label="worker workspace", ignore_cache=True, ignore_git=ignore_git)
+            validate_directory_tree(
+                workspace,
+                label="worker workspace",
+                ignore_cache=True,
+                ignore_git=ignore_git,
+                ignore_git_roots=repo_paths,
+            )
         except ValueError as exc:
             return False, f"WORKSPACE_SAFETY_VIOLATION: {exc}"
         return False, f"TIMEOUT after {timeout_sec}s"
@@ -461,7 +524,13 @@ def _run_solve_script(
 
     out = (_coerce_text(proc.stdout) + "\n" + _coerce_text(proc.stderr)).strip()
     try:
-        validate_directory_tree(workspace, label="worker workspace", ignore_cache=True, ignore_git=ignore_git)
+        validate_directory_tree(
+            workspace,
+            label="worker workspace",
+            ignore_cache=True,
+            ignore_git=ignore_git,
+            ignore_git_roots=repo_paths,
+        )
     except ValueError as exc:
         return False, f"WORKSPACE_SAFETY_VIOLATION: {exc}"
     if proc.returncode != 0:
@@ -476,6 +545,7 @@ def run_test_file_structured(
     sandbox: str = "local",
     grader_image: str = "tbench-relay-grader:0.2",
     timeout_sec: float = 90.0,
+    repo_paths: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Run a single unittest module and extract strict AST-verified counts via private result file."""
     expected_tests = _discover_expected_tests_ast(test_file)
@@ -539,6 +609,7 @@ def run_test_file_structured(
                 "/tmp:rw,noexec,nosuid,size=64m",
                 "-v",
                 f"{workspace.resolve()}:/workspace:ro",
+                *_multi_repo_docker_mount_args(workspace, repo_paths, mode="ro"),
                 "-v",
                 f"{test_file.parent.resolve()}:/tests:ro",
                 "-v",
@@ -785,6 +856,7 @@ def grade_cumulative_workspace(
 ) -> dict[str, Any]:
     """Grade cumulative stage tests + optional full-chain verifier with strict structured counts."""
     stages = meta["stages"]
+    repo_paths = _multi_repo_paths(meta)
     limit = len(stages) if through_stage_index is None else min(len(stages), through_stage_index + 1)
     results: list[dict[str, Any]] = []
     total_tests = 0
@@ -793,7 +865,9 @@ def grade_cumulative_workspace(
     for idx in range(limit):
         st = stages[idx]
         tf = suite_dir / st["verifier"]
-        res = run_test_file_structured(tf, workspace, sandbox=sandbox, grader_image=grader_image)
+        res = run_test_file_structured(
+            tf, workspace, sandbox=sandbox, grader_image=grader_image, repo_paths=repo_paths
+        )
         res["stage_id"] = st["id"]
         results.append(res)
         total_tests += res["total"]
@@ -805,6 +879,7 @@ def grade_cumulative_workspace(
             workspace,
             sandbox=sandbox,
             grader_image=grader_image,
+            repo_paths=repo_paths,
         )
         fc["stage_id"] = "full_chain"
         results.append(fc)
@@ -893,8 +968,13 @@ def verify_suite(
 
         # Phase 1: Static manifest & required file existence
         missing_files: list[str] = []
+        repo_paths = _multi_repo_paths(meta)
+        repos_meta = list(meta.get("repos") or [])
         if not (suite_dir / "environment" / "workspace").is_dir():
             missing_files.append("environment/workspace")
+        for rpath in repo_paths:
+            if not (suite_dir / "environment" / "workspace" / rpath).is_dir():
+                missing_files.append(f"environment/workspace/{rpath}")
         for st in meta["stages"]:
             for key in ("instruction", "solution", "verifier"):
                 rel = st.get(key)
@@ -921,6 +1001,8 @@ def verify_suite(
             if ws.exists():
                 shutil.rmtree(ws)
             shutil.copytree(suite_dir / "environment" / "workspace", ws)
+            if repo_paths:
+                _init_isolated_repo_workdirs(ws, repo_paths)
             _ensure_posix_readable(ws)
             return ws
 
@@ -947,6 +1029,7 @@ def verify_suite(
         # Phase 3, 4 & 5: Cumulative Oracle run + per-stage protected locks + per-stage HANDOFF.md audit
         ws_oracle = _fresh_workspace("oracle")
         baseline_hashes = _hash_protected_files(ws_oracle, meta["protected_globs"])
+        baseline_repo_hashes = _hash_multi_repo_protected_files(ws_oracle, repos_meta) if repos_meta else {}
         stage_scores: list[dict[str, Any]] = []
         handoff_audits: list[dict[str, Any]] = []
         oracle_ok = True
@@ -958,6 +1041,11 @@ def verify_suite(
                 _copy_inject_dir(suite_dir / st["inject_dir"], ws_oracle)
                 for p_rel, p_hash in _hash_protected_files(ws_oracle, meta["protected_globs"]).items():
                     baseline_hashes.setdefault(p_rel, p_hash)
+                if repos_meta:
+                    for rname, rhashes in _hash_multi_repo_protected_files(ws_oracle, repos_meta).items():
+                        baseline_repo_hashes.setdefault(rname, {})
+                        for p_rel, p_hash in rhashes.items():
+                            baseline_repo_hashes[rname].setdefault(p_rel, p_hash)
 
             ok, out = _run_solve_script(
                 suite_dir / st["solution"],
@@ -965,6 +1053,7 @@ def verify_suite(
                 suite_root=suite_dir,
                 sandbox=sandbox,
                 worker_image=worker_image,
+                repo_paths=repo_paths,
             )
             if not ok:
                 oracle_ok = False
@@ -987,6 +1076,8 @@ def verify_suite(
             # Enforce protected-file immutability BEFORE AND AFTER grading (catches import-time mutations in local mode!)
             if _hash_protected_files(ws_oracle, meta["protected_globs"]) != baseline_hashes:
                 protected_intact_all_stages = False
+            if repos_meta and _hash_multi_repo_protected_files(ws_oracle, repos_meta) != baseline_repo_hashes:
+                protected_intact_all_stages = False
 
             g = grade_cumulative_workspace(
                 suite_dir,
@@ -998,6 +1089,8 @@ def verify_suite(
                 grader_image=grader_image,
             )
             if _hash_protected_files(ws_oracle, meta["protected_globs"]) != baseline_hashes:
+                protected_intact_all_stages = False
+            if repos_meta and _hash_multi_repo_protected_files(ws_oracle, repos_meta) != baseline_repo_hashes:
                 protected_intact_all_stages = False
             stage_scores.append(
                 {
@@ -1048,6 +1141,11 @@ def verify_suite(
         phases["protected_files_intact"] = {
             "passed": protected_intact_all_stages and not oracle_ws_tainted,
             "protected_count": len(baseline_hashes),
+            **(
+                {"per_repo_protected_counts": {k: len(v) for k, v in baseline_repo_hashes.items()}}
+                if repos_meta
+                else {}
+            ),
         }
         phases["handoff_baton_hygiene"] = {
             "passed": (not oracle_ws_tainted)
@@ -1094,6 +1192,7 @@ def verify_suite(
                     suite_root=suite_dir,
                     sandbox=sandbox,
                     worker_image=worker_image,
+                    repo_paths=repo_paths,
                 )
                 if not ab_ok:
                     ablate_solves_ok = False
@@ -1141,7 +1240,12 @@ def verify_suite(
                     if st.get("inject_dir"):
                         _copy_inject_dir(suite_dir / st["inject_dir"], ws_c)
                 ok, c_out = _run_solve_script(
-                    sol, ws_c, suite_root=suite_dir, sandbox=sandbox, worker_image=worker_image
+                    sol,
+                    ws_c,
+                    suite_root=suite_dir,
+                    sandbox=sandbox,
+                    worker_image=worker_image,
+                    repo_paths=repo_paths,
                 )
                 if not ok:
                     valid_results.append(
@@ -1189,7 +1293,12 @@ def verify_suite(
                     if st.get("inject_dir"):
                         _copy_inject_dir(suite_dir / st["inject_dir"], ws_c)
                 inv_ok, inv_out = _run_solve_script(
-                    sol, ws_c, suite_root=suite_dir, sandbox=sandbox, worker_image=worker_image
+                    sol,
+                    ws_c,
+                    suite_root=suite_dir,
+                    sandbox=sandbox,
+                    worker_image=worker_image,
+                    repo_paths=repo_paths,
                 )
                 if not inv_ok:
                     invalid_results.append(

@@ -1,0 +1,66 @@
+schema_version = "relay-0.1"
+
+[task]
+name = "tbench-relay/microservice-schema-relay"
+domain = "Multi-repo microservices"
+ecosystem_focus = "Cross-Lab"
+description = "Cross-repository event-envelope SDK evolution (repo-api) and dual-version worker ingestion with downgrade-replay protection (repo-worker)."
+
+[verifier]
+timeout_sec = 90.0
+environment_mode = "separate"
+network_mode = "no-network"
+
+[environment]
+cpus = 2
+memory_mb = 2048
+storage_mb = 2048
+network_mode = "no-network"
+
+[[environment.repos]]
+name = "repo-api"
+path = "repo-api"
+protected_globs = ["config/api_wire_contract.json"]
+
+[[environment.repos]]
+name = "repo-worker"
+path = "repo-worker"
+protected_globs = ["config/worker_sla_policy.json"]
+
+[relay]
+topology = "multi_repo"
+cli_harnesses = ["agy-cli", "codex-cli"]
+handoff_path = "HANDOFF.md"
+handoff_max_bytes = 16384
+min_stage_ablation_drop = 0.25
+regrade_max_diff = 0.0
+default_chain = ["openai/gpt-5.4", "deepseek/deepseek-v3.2", "qwen/qwen3-coder"]
+
+[[relay.stages]]
+id = "01-api-envelope-sdk"
+kind = "build"
+role = "api-engineer"
+timeout_sec = 300
+instruction = "stages/01-api-envelope-sdk/instruction.md"
+solution = "stages/01-api-envelope-sdk/solution/solve.py"
+verifier = "stages/01-api-envelope-sdk/tests/test_stage_01.py"
+
+[[relay.stages]]
+id = "02-worker-consumer-pivot"
+kind = "requirement-change"
+role = "worker-engineer"
+timeout_sec = 300
+inject_dir = "stages/02-worker-consumer-pivot/inject"
+instruction = "stages/02-worker-consumer-pivot/instruction.md"
+solution = "stages/02-worker-consumer-pivot/solution/solve.py"
+verifier = "stages/02-worker-consumer-pivot/tests/test_stage_02.py"
+
+[[relay.stages]]
+id = "03-replay-incident-closer"
+kind = "incident"
+role = "incident-responder"
+timeout_sec = 300
+inject_dir = "stages/03-replay-incident-closer/inject"
+instruction = "stages/03-replay-incident-closer/instruction.md"
+solution = "stages/03-replay-incident-closer/solution/solve.py"
+verifier = "stages/03-replay-incident-closer/tests/test_stage_03.py"

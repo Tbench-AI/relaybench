@@ -147,7 +147,7 @@ def test_grader_infra_failure_invalidates_verify_and_eval_provenance(monkeypatch
         api_key="test-key",
         chain=["openai/gpt-5.4"],
     )
-    assert res["execution"]["trials_executed"] == 12
+    assert res["execution"]["trials_executed"] == 15
     assert res["execution"]["trials_completed"] == 0
     assert res["execution"]["coverage"] == "partial"
     assert res["execution"]["all_stages_executed_ok"] is False
