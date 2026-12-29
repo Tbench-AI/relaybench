@@ -1,0 +1,14 @@
+{
+  "interrupted_migration": [3, "journal-index", "CREATE INDEX journal_account_idx ON backfill_journal(account_id);"],
+  "journal_ddl": "CREATE TABLE backfill_journal (seq INTEGER PRIMARY KEY, event_id TEXT NOT NULL, account_id INTEGER NOT NULL, amount_cents INTEGER NOT NULL, source_revision INTEGER NOT NULL, committed INTEGER NOT NULL CHECK(committed IN (0, 1)));",
+  "journal_rows": [
+    [1, "acct-4-v1", 4, 440, 1, 1],
+    [2, "acct-4-v1", 4, 440, 1, 1],
+    [3, "acct-3-torn", 3, -999, 4, 0],
+    [4, "acct-1-v0", 1, 100, 0, 1],
+    [5, "acct-1-v2", 1, 125, 2, 1]
+  ],
+  "incident": "A reader pinned the WAL during a checkpoint. Committed state includes the backfill cursor, an in_progress migration reservation and journal records. A later SQLite write transaction never committed.",
+  "reservation_contract": "An in_progress schema_migrations row is a durable reservation. Migration SQL and the transition to applied would have committed together, so dropping the reservation leaves the prior version intact.",
+  "journal_contract": "A committed flag of 0 means a durable staging row that is safe to discard. Among committed rows, an event_id identifies one immutable payload. Apply only payloads matching the current account values and revision."
+}
