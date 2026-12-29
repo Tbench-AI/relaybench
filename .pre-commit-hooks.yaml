@@ -1,0 +1,15 @@
+- id: relaybench-handoff-lint
+  name: Lint HANDOFF.md
+  description: Validate HANDOFF.md byte budget, structure, file grounding, and anti-smuggling hygiene.
+  entry: relaybench handoff lint --root .
+  language: python
+  files: (^|/)HANDOFF\.md$
+  types: [markdown]
+
+- id: relaybench-contract-check
+  name: Check .relay handoff contracts
+  description: Statically verify sender guarantees imply recipient requirements in .relay contract files.
+  entry: relaybench contract check
+  language: python
+  files: \.relay$
+  types: [text]
