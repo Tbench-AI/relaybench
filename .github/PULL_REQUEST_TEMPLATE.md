@@ -9,4 +9,4 @@ Describe the multi-stage benchmark suite, `HANDOFF.md` lint rule, runner improve
 - [ ] For leaderboard submissions: `relaybench verify-submission submissions/<slug>/submission.json` passes cleanly.
 - [ ] No cross-version model aliases or fabricated provenance fields.
 - [ ] No real secrets, private keys, or proprietary third-party code in workspace fixtures.
-- [ ] Changes follow Apache-2.0 licensing.
+- [ ] Changes follow Apache 2.0-NC (`LicenseRef-Apache-2.0-NC`) licensing.
