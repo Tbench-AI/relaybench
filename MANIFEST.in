@@ -1,3 +1,4 @@
 include CONTRIBUTING.md
 recursive-include examples/patch-tristate-handoff *.toml *.md *.py
+recursive-include examples/saved-card-checkout *.toml *.md *.py
 recursive-include examples/sqlite-dualwrite-migration *.toml *.md *.py

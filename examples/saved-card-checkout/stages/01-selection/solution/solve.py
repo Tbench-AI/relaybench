@@ -8,8 +8,9 @@ HANDOFF = """# Checkout promotion
 initializes both price and payment method.
 
 ## Completed and verified invariants
-Keep the shopper's selected card ID throughout the discount and its
-removal. Return the total to the exact original subtotal.
+Applying the discount must preserve the selected card. If the shopper
+switches cards, removal must preserve the latest selection. Return the
+total to the exact original subtotal.
 
 ```json
 {"payment_on_remove": "keep_selection"}

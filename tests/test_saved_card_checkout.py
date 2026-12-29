@@ -26,7 +26,9 @@ def test_verify_saved_card_checkout():
     assert phases["regrade_determinism"]["diff"] == 0
     assert {case["case"] for case in phases["crucible_valid"]["cases"]} == {"restore-choice"}
     invalid = phases["crucible_invalid"]["cases"]
-    assert {case["case"] for case in invalid} == {"reset-first", "choose-second", "round-early"}
+    assert {case["case"] for case in invalid} == {
+        "reset-first", "choose-second", "round-early", "snapshot-on-apply",
+    }
     assert all(case["solve_ok"] and case["harness_ok"] and case["score"] == 0.6667 for case in invalid)
 
 
@@ -43,34 +45,57 @@ def scores(workspace):
 
 
 @pytest.mark.parametrize(
-    "variant, price_ok, expected",
+    "variant, price_ok, unchanged, switched",
     [
-        ("invalid/reset-first", True, ["A", "B", "A", "B"]),
-        ("invalid/choose-second", True, ["B", "A", "B", "A"]),
-        ("invalid/round-early", False, ["B", "B", "A", "A"]),
-        ("valid/restore-choice", True, ["B", "B", "A", "A"]),
+        ("invalid/reset-first", True, ["A", "B", "A", "B"], ["A", "B", "A", "B"]),
+        ("invalid/choose-second", True, ["B", "A", "B", "A"], ["B", "A", "B", "A"]),
+        ("invalid/round-early", False, ["B", "B", "A", "A"], ["A", "A", "B", "B"]),
+        ("invalid/snapshot-on-apply", True, ["B", "B", "A", "A"], ["B", "B", "A", "A"]),
+        ("valid/restore-choice", True, ["B", "B", "A", "A"], ["A", "A", "B", "B"]),
     ],
 )
-def test_same_note_different_implementations(workspace, variant, price_ok, expected):
+def test_same_note_different_implementations(workspace, variant, price_ok, unchanged, switched):
     script = SUITE / "crucible" / variant / "solve.py"
     subprocess.run([sys.executable, str(script), str(workspace)], check=True)
-    assert scores(workspace) == [True, price_ok, expected == ["B", "B", "A", "A"]]
-    # Keep each chosen ID fixed while reversing the input order.
+    card_ok = unchanged == ["B", "B", "A", "A"] and switched == ["A", "A", "B", "B"]
+    assert scores(workspace) == [True, price_ok, card_ok]
+    # Check the actual card IDs behind the example's score table.
     probe = """
 import json
 from checkout import Checkout
-observed = []
-for choice in ("B", "A"):
-    for cards in (("A", "B"), ("B", "A")):
-        order = Checkout(1479, cards)
-        order.select_card(choice)
-        order.apply_promo("SAVE10")
-        order.remove_promo()
-        observed.append(order.selected_card)
-print(json.dumps(observed))
+def observe(switch):
+    observed = []
+    for choice, other in (("B", "A"), ("A", "B")):
+        for cards in (("A", "B"), ("B", "A")):
+            order = Checkout(1479, cards)
+            order.select_card(choice)
+            order.apply_promo("SAVE10")
+            if switch:
+                order.select_card(other)
+            order.remove_promo()
+            observed.append(order.selected_card)
+    return observed
+print(json.dumps([observe(False), observe(True)]))
 """
     seen = subprocess.check_output([sys.executable, "-B", "-c", probe], cwd=workspace, text=True)
-    assert json.loads(seen) == expected
+    assert json.loads(seen) == [unchanged, switched]
+
+
+def test_switch_only_price_error_keeps_card_credit(workspace):
+    run_path(str(SUITE / "stages/01-selection/solution/solve.py"))["main"](workspace)
+    (workspace / "promotions.py").write_text(
+        """def apply_promo(order, code):
+    order.card_at_apply = order.selected_card
+    order.total_cents -= order.subtotal_cents // 10
+
+
+def remove_promo(order):
+    if order.selected_card == order.card_at_apply:
+        order.total_cents = order.subtotal_cents
+""",
+        encoding="utf-8",
+    )
+    assert scores(workspace) == [True, False, True]
 
 
 def test_worker_follows_decision_but_state_is_graded_independently(workspace):
