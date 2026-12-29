@@ -1,0 +1,15 @@
+{
+  "source": "accounts",
+  "projection": "account_projection",
+  "checkpoint": "backfill_checkpoints",
+  "job": "account_projection",
+  "batch_size": 2,
+  "migration": [
+    2,
+    "projection-and-checkpoint",
+    "CREATE TABLE account_projection (account_id INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE, amount_cents INTEGER NOT NULL, source_revision INTEGER NOT NULL); CREATE TABLE backfill_checkpoints (job TEXT PRIMARY KEY, last_id INTEGER NOT NULL, status TEXT NOT NULL CHECK(status IN ('in_progress', 'complete')));"
+  ],
+  "source_contract": "accounts(id INTEGER PRIMARY KEY, amount_cents INTEGER NOT NULL, revision INTEGER NOT NULL). IDs are positive, IDs are immutable for the life of a row, and each update to amount_cents increases that row's revision. Application writers own accounts and enable foreign keys.",
+  "cursor_contract": "Process at most batch_size source rows per call. First copy ascending IDs strictly above last_id. When that range is empty, repair missing or stale projections anywhere in ascending ID order without advancing last_id. Mark complete only on an empty repair pass.",
+  "rollback_contract": "While in progress, the projection belongs to this job. Remove its rows and checkpoint atomically. Leave a completed projection and checkpoint intact. Never alter accounts or schema_migrations."
+}

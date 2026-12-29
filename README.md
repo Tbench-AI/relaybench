@@ -15,7 +15,7 @@ Single-agent benchmarks measure one model in one uninterrupted context window. R
 **Tbench RelayBench** gives you two things out of the box with **zero runtime dependencies** (pure Python 3.11+ stdlib):
 
 1. **A daily developer CLI & GitHub Action for `HANDOFF.md`** - generate, lint, and score repository handoff notes for byte budget (`<=16 KiB`), verified file-path grounding under `--root`, test evidence, internal contradictions, transcript smuggling, and prompt-injection directives.
-2. **A deterministic multi-stage coding handoff benchmark, budget router, and MAGRPO exporter** - ship with 3 verified `public_reference` suites, 9-phase verification (`NOP=0`, `Oracle=1`, protected-file SHA-256 locks, stage ablation, valid/invalid Crucibles, deterministic regrade), strictly binding compute-budget routing, true newline-delimited `.jsonl` MAGRPO rollouts, and a one-command task scaffolding wizard.
+2. **A deterministic multi-stage coding handoff benchmark, budget router, and MAGRPO exporter** - ship with 4 verified `public_reference` suites, 9-phase verification (`NOP=0`, `Oracle=1`, protected-file SHA-256 locks, stage ablation, valid/invalid Crucibles, deterministic regrade), strictly binding compute-budget routing, true newline-delimited `.jsonl` MAGRPO rollouts, and a one-command task scaffolding wizard.
 
 ---
 
@@ -72,15 +72,16 @@ last line of a readable source file in that checkout.
 
 ## Packaged Public Reference Suites
 
-This open-source repository ships the **3 approved `public_reference` suites** (17 additional suites remain privately held out on [relay.tbench.in](https://relay.tbench.in) to prevent training-set contamination):
+This open-source repository ships four `public_reference` suites (17 additional suites remain privately held out on [relay.tbench.in](https://relay.tbench.in) to prevent training-set contamination):
 
 | Suite | Stages | Topology | Scenario |
 |---|---:|---|---|
+| `sqlite-wal-migration-relay` | 3 | `sequential` | Checksummed SQLite WAL migrations, resumable online backfill, and recovery from an interrupted checkpoint |
 | `ledger-settlement-relay` | 3 | `sequential` | Integer minor-unit double-entry ledger -> T+1 Decimal FX settlement + closed periods -> torn-WAL recovery |
 | `cross-lab-lora-grad-checkpoint-relay` | 3 | `sequential` | LoRA frozen-base autograd -> token-weighted variable-length microbatch accumulation -> dynamic AMP overflow guard |
 | `antigravity-moe-swarm` | 3 | `swarm_fanout` | Deterministic Top-K MoE router -> Expert-Parallel all-to-all dispatch -> hot-expert FP8 burst mitigation |
 
-Verify all 3 suites end-to-end (9 phases each: static check, `NOP=0.0`, cumulative `Oracle=1.0`, protected-file SHA-256 integrity, `HANDOFF.md` hygiene, deterministic regrade, stage ablation, Crucible valid = `1.0`, Crucible saboteur < `1.0`):
+Verify all four suites end-to-end (9 phases each: static check, `NOP=0.0`, cumulative `Oracle=1.0`, protected-file SHA-256 integrity, `HANDOFF.md` hygiene, deterministic regrade, stage ablation, Crucible valid = `1.0`, Crucible saboteur < `1.0`):
 
 ```bash
 relaybench verify --all

@@ -1,0 +1,29 @@
+{
+  "sqlite": {
+    "storage": "file-backed",
+    "journal_mode": "WAL",
+    "synchronous": "FULL",
+    "foreign_keys": true,
+    "transaction": "BEGIN IMMEDIATE",
+    "checkpoint": "TRUNCATE after recovery commits",
+    "integrity_check": "ok"
+  },
+  "schema_migrations": {
+    "version": "INTEGER PRIMARY KEY, positive",
+    "name": "TEXT NOT NULL",
+    "checksum": "TEXT NOT NULL, lowercase SHA-256 of exact UTF-8 SQL",
+    "applied_at": "TEXT, UTC ISO-8601 for applied rows and NULL for in_progress rows",
+    "status": "TEXT NOT NULL, applied or in_progress"
+  },
+  "idempotency": {
+    "order": "ascending unique versions",
+    "identity": "existing version, name and checksum must agree",
+    "applied_rows": "preserve all fields on replay",
+    "history": "reject new versions below the last applied version"
+  },
+  "rollback": {
+    "migration": "schema changes, data changes and applied record commit together per version",
+    "backfill": "discard unfinished derived state while preserving source writes and applied migrations",
+    "recovery": "let SQLite discard uncommitted frames, then reconcile durable application work before truncating the WAL"
+  }
+}

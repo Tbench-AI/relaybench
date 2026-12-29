@@ -32,7 +32,7 @@ def test_eval_provenance_marks_oracle_partial_run_not_leaderboard_eligible() -> 
         sandbox="local",
     )
     ex = res["execution"]
-    assert ex["tasks_expected"] == 3
+    assert ex["tasks_expected"] == 4
     assert ex["tasks_executed"] == 1
     assert ex["trials_executed"] == 2
     assert ex["coverage"] == "partial"
