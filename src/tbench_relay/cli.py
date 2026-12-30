@@ -39,6 +39,7 @@ from .submissions import (
     verify_submission_file,
 )
 from .suites import discover_suites, select_suites
+from .crucible_check import check_crucible_files
 from .verify import verify_suites
 
 
@@ -572,6 +573,19 @@ def _cmd_verify_submission(args: argparse.Namespace) -> int:
     return 0 if res["valid"] else 1
 
 
+def _cmd_check_crucible(args: argparse.Namespace) -> int:
+    res = check_crucible_files(Path(args.oracle), Path(args.saboteur), max_jaccard=args.max_jaccard)
+    if args.format == "json":
+        _emit_output(json.dumps(res, indent=2), args.out)
+    else:
+        tag = "PASS" if res["ok"] else "FAIL"
+        lines = [f"RELAYBENCH   check-crucible -> {tag} (jaccard={res['token_jaccard']:.4f} <= {res['max_jaccard']:.4f})"]
+        for iss in res["issues"]:
+            lines.append(f"  - {iss}")
+        _emit_output("\n".join(lines) + "\n", args.out)
+    return 0 if res["ok"] else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="relaybench",
@@ -743,6 +757,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_ah.add_argument("--format", choices=["terminal", "json"], default="terminal")
     p_ah.add_argument("--out", help="Optional output file path.")
     p_ah.set_defaults(func=_cmd_analyze_handoff)
+
+    p_ccr = sub.add_parser("check-crucible", help="Check token-Jaccard separation between oracle and saboteur artifacts.")
+    p_ccr.add_argument("oracle", help="Path to oracle solution or handoff artifact.")
+    p_ccr.add_argument("saboteur", help="Path to saboteur control artifact.")
+    p_ccr.add_argument("--max-jaccard", type=float, default=0.85)
+    p_ccr.add_argument("--format", choices=["terminal", "json"], default="terminal")
+    p_ccr.add_argument("--out", help="Optional output file path.")
+    p_ccr.set_defaults(func=_cmd_check_crucible)
 
     return parser
 
