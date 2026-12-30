@@ -33,6 +33,7 @@ from .report import (
 )
 from .route import plan_budgeted_route
 from .scaffold import scaffold_new_task
+from .leaderboard import collect_leaderboard_rows, render_leaderboard_csv, render_leaderboard_markdown
 from .submissions import (
     build_submission_pack,
     render_submission_markdown,
@@ -572,6 +573,17 @@ def _cmd_verify_submission(args: argparse.Namespace) -> int:
     return 0 if res["valid"] else 1
 
 
+def _cmd_leaderboard(args: argparse.Namespace) -> int:
+    rows = collect_leaderboard_rows(Path(args.dir), verified_only=not args.include_unverified)
+    if args.format == "json":
+        _emit_output(json.dumps({"rows": rows}, indent=2), args.out)
+    elif args.format == "csv":
+        _emit_output(render_leaderboard_csv(rows), args.out)
+    else:
+        _emit_output(render_leaderboard_markdown(rows), args.out)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="relaybench",
@@ -743,6 +755,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_ah.add_argument("--format", choices=["terminal", "json"], default="terminal")
     p_ah.add_argument("--out", help="Optional output file path.")
     p_ah.set_defaults(func=_cmd_analyze_handoff)
+
+    p_lb = sub.add_parser("leaderboard", help="Aggregate verified submission.json bundles into a ranked leaderboard.")
+    p_lb.add_argument("--dir", default="submissions", help="Directory containing submission.json bundles.")
+    p_lb.add_argument("--include-unverified", action="store_true", help="Include bundles that fail integrity verification.")
+    p_lb.add_argument("--format", choices=["markdown", "json", "csv"], default="markdown")
+    p_lb.add_argument("--out", help="Optional output file path.")
+    p_lb.set_defaults(func=_cmd_leaderboard)
 
     return parser
 
