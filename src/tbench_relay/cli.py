@@ -584,11 +584,13 @@ def _cmd_simulate_chain(args: argparse.Namespace) -> int:
     if args.format == "json":
         _emit_output(json.dumps(res, indent=2), args.out)
     else:
+        cps = res["cost_per_success_usd"]
+        cps_str = f"${cps:.4f}" if cps is not None else "n/a"
         lines = [
             f"RELAYBENCH   simulate-chain ({res['stages']} stages, {res['trials']} trials)",
             f"  chain: {' -> '.join(res['chain'])}",
             f"  end-to-end pass: {res['end_to_end_pass_rate']:.2%} (95% CI [{res['ci_95'][0]:.2%}, {res['ci_95'][1]:.2%}])",
-            f"  mean cost: ${res['mean_cost_usd']:.4f} | cost/success: {f'${res["cost_per_success_usd"]:.4f}' if res['cost_per_success_usd'] is not None else 'n/a'}",
+            f"  mean cost: ${res['mean_cost_usd']:.4f} | cost/success: {cps_str}",
         ]
         _emit_output("\n".join(lines) + "\n", args.out)
     return 0
