@@ -24,6 +24,7 @@ from .magrpo import export_magrpo_jsonl
 from .models import MODEL_REGISTRY
 from .pr_comment import check_contracts, handoff_gate_passed, post_or_update_pr_comment, render_pr_comment
 from .providers.openrouter import DEFAULT_OPENROUTER_CHAT_URL
+from .stage_diff import compare_stage_runs, render_stage_diff_markdown
 from .report import (
     build_comparison,
     load_demo_handoff,
@@ -572,6 +573,19 @@ def _cmd_verify_submission(args: argparse.Namespace) -> int:
     return 0 if res["valid"] else 1
 
 
+def _cmd_compare_stages(args: argparse.Namespace) -> int:
+    base_data, _ = load_run_source(args.base)
+    cand_data, _ = load_run_source(args.candidate)
+    diff = compare_stage_runs(base_data, cand_data)
+    if args.format == "json":
+        _emit_output(json.dumps(diff, indent=2), args.out)
+    else:
+        _emit_output(render_stage_diff_markdown(diff), args.out)
+    if args.fail_on_regression and diff["regressions"] > 0:
+        return 1
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="relaybench",
@@ -743,6 +757,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_ah.add_argument("--format", choices=["terminal", "json"], default="terminal")
     p_ah.add_argument("--out", help="Optional output file path.")
     p_ah.set_defaults(func=_cmd_analyze_handoff)
+
+    p_cs = sub.add_parser("compare-stages", help="Compare per-stage pass rates between baseline and candidate eval runs.")
+    p_cs.add_argument("candidate", help="Candidate eval JSON path (or demo:candidate).")
+    p_cs.add_argument("--base", default="demo:base", help="Baseline eval JSON path (or demo:base).")
+    p_cs.add_argument("--fail-on-regression", action="store_true", help="Exit 1 if any stage regresses.")
+    p_cs.add_argument("--format", choices=["markdown", "json"], default="markdown")
+    p_cs.add_argument("--out", help="Optional output file path.")
+    p_cs.set_defaults(func=_cmd_compare_stages)
 
     return parser
 
