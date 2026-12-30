@@ -32,6 +32,7 @@ from .report import (
     render_comparison_markdown,
 )
 from .route import plan_budgeted_route
+from .chain_sim import simulate_model_chain
 from .scaffold import scaffold_new_task
 from .submissions import (
     build_submission_pack,
@@ -572,6 +573,27 @@ def _cmd_verify_submission(args: argparse.Namespace) -> int:
     return 0 if res["valid"] else 1
 
 
+def _cmd_simulate_chain(args: argparse.Namespace) -> int:
+    chain = [m.strip() for m in args.chain.split(",") if m.strip()]
+    res = simulate_model_chain(
+        chain,
+        trials=args.trials,
+        handoff_penalty=args.handoff_penalty,
+        seed=args.seed,
+    )
+    if args.format == "json":
+        _emit_output(json.dumps(res, indent=2), args.out)
+    else:
+        lines = [
+            f"RELAYBENCH   simulate-chain ({res['stages']} stages, {res['trials']} trials)",
+            f"  chain: {' -> '.join(res['chain'])}",
+            f"  end-to-end pass: {res['end_to_end_pass_rate']:.2%} (95% CI [{res['ci_95'][0]:.2%}, {res['ci_95'][1]:.2%}])",
+            f"  mean cost: ${res['mean_cost_usd']:.4f} | cost/success: {f'${res["cost_per_success_usd"]:.4f}' if res['cost_per_success_usd'] is not None else 'n/a'}",
+        ]
+        _emit_output("\n".join(lines) + "\n", args.out)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="relaybench",
@@ -743,6 +765,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_ah.add_argument("--format", choices=["terminal", "json"], default="terminal")
     p_ah.add_argument("--out", help="Optional output file path.")
     p_ah.set_defaults(func=_cmd_analyze_handoff)
+
+    p_sc = sub.add_parser("simulate-chain", help="Monte Carlo simulator for multi-stage handoff retention and cost CIs.")
+    p_sc.add_argument("--chain", required=True, help="Comma-separated canonical model IDs per stage.")
+    p_sc.add_argument("--trials", type=int, default=500)
+    p_sc.add_argument("--handoff-penalty", type=float, default=0.08)
+    p_sc.add_argument("--seed", type=int, default=42)
+    p_sc.add_argument("--format", choices=["terminal", "json"], default="terminal")
+    p_sc.add_argument("--out", help="Optional output file path.")
+    p_sc.set_defaults(func=_cmd_simulate_chain)
 
     return parser
 
