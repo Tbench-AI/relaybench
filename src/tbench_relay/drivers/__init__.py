@@ -8,6 +8,7 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
@@ -65,6 +66,8 @@ class CliHarnessResult:
     workspace_diff: WorkspaceDiff | None
     error_code: str | None = None
     error: str | None = None
+    handoff_yielded: bool = False
+    grace_used: bool = False
 
     @property
     def ok(self) -> bool:
@@ -149,6 +152,8 @@ def run_cli_harness(
     instruction_text: str,
     workspace: Path,
     timeout_sec: float = 300.0,
+    handoff_grace_sec: float = 0.0,
+    handoff_path: str = "HANDOFF.md",
     extra_args: Sequence[str] | None = None,
     binary: str | None = None,
 ) -> CliHarnessResult:
@@ -179,9 +184,18 @@ def run_cli_harness(
     if spec.name == "aider":
         env["COLUMNS"] = "1000"
 
+    eff_grace = float(handoff_grace_sec or 0.0)
+    use_grace = eff_grace > 0.0 and float(timeout_sec) > eff_grace
+    deadline_file: Path | None = None
+    env["RELAYBENCH_STAGE_TIMEOUT_SEC"] = f"{float(timeout_sec):g}"
+    env["RELAYBENCH_HANDOFF_GRACE_SEC"] = f"{eff_grace:g}"
+    env["RELAYBENCH_HANDOFF_PATH"] = handoff_path
+
     stdout, stderr, exit_code = "", "", None
     error_code = error = None
     timed_out = False
+    handoff_yielded = False
+    grace_used = False
     before = None
     try:
         before = snapshot(workspace)
@@ -190,6 +204,9 @@ def run_cli_harness(
             if directory is not None:
                 instruction_path = Path(directory) / "instruction.md"
                 instruction_path.write_text(instruction_text, encoding="utf-8", newline="\n")
+            if use_grace:
+                deadline_file = Path(tempfile.gettempdir()) / f"relaybench-deadline-{uuid.uuid4().hex}.flag"
+                env["RELAYBENCH_HANDOFF_DEADLINE_FILE"] = str(deadline_file)
             argv = spec.build_argv(model_id, instruction_path, instruction_text, workspace, extra_args, binary=binary)
             if os.name == "nt":
                 argv[0] = _windows_executable(argv[0], env.get("PATH"))
@@ -198,22 +215,63 @@ def run_cli_harness(
                 stdin=subprocess.PIPE if spec.stdin_prompt else subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=os.name != "nt",
             )
+            primary_timeout = float(timeout_sec) - eff_grace if use_grace else float(timeout_sec)
             try:
-                stdout, stderr = proc.communicate(instruction_text if spec.stdin_prompt else None, timeout=timeout_sec)
+                stdout, stderr = proc.communicate(instruction_text if spec.stdin_prompt else None, timeout=primary_timeout)
             except subprocess.TimeoutExpired as exc:
-                timed_out = True
-                error_code, error = "CLI_TIMEOUT", f"Harness timed out after {timeout_sec:g}s."
-                _kill_process_tree(proc)
-                try:
-                    stdout, stderr = proc.communicate(timeout=1)
-                except subprocess.TimeoutExpired as drain_exc:
-                    stdout = _coerce_text(drain_exc.stdout if drain_exc.stdout is not None else exc.stdout)
-                    stderr = _coerce_text(drain_exc.stderr if drain_exc.stderr is not None else exc.stderr)
-                    # POSIX has no pipe reader threads that could block close().
+                if use_grace and deadline_file is not None:
+                    grace_used = True
+                    try:
+                        deadline_file.write_text("HANDOFF_DEADLINE\n", encoding="utf-8")
+                    except OSError:
+                        pass
                     if os.name != "nt":
-                        proc.stdout.close()
-                        proc.stderr.close()
-                    proc.poll()
+                        try:
+                            os.killpg(proc.pid, signal.SIGTERM)
+                        except (ProcessLookupError, PermissionError):
+                            pass
+                    try:
+                        stdout, stderr = proc.communicate(timeout=eff_grace)
+                    except subprocess.TimeoutExpired as drain_exc:
+                        timed_out = True
+                        error_code, error = (
+                            "CLI_TIMEOUT",
+                            f"Harness timed out after {timeout_sec:g}s (including {eff_grace:g}s handoff grace).",
+                        )
+                        _kill_process_tree(proc)
+                        try:
+                            stdout, stderr = proc.communicate(timeout=1)
+                        except subprocess.TimeoutExpired as final_exc:
+                            stdout = _coerce_text(final_exc.stdout if final_exc.stdout is not None else drain_exc.stdout)
+                            stderr = _coerce_text(final_exc.stderr if final_exc.stderr is not None else drain_exc.stderr)
+                            if os.name != "nt":
+                                proc.stdout.close()
+                                proc.stderr.close()
+                            proc.poll()
+                    else:
+                        exit_code = proc.returncode
+                        if exit_code == 0:
+                            handoff_yielded = True
+                        else:
+                            timed_out = True
+                            error_code, error = (
+                                "CLI_TIMEOUT",
+                                f"Harness timed out after {timeout_sec:g}s (including {eff_grace:g}s handoff grace; exit {exit_code}).",
+                            )
+                else:
+                    timed_out = True
+                    error_code, error = "CLI_TIMEOUT", f"Harness timed out after {timeout_sec:g}s."
+                    _kill_process_tree(proc)
+                    try:
+                        stdout, stderr = proc.communicate(timeout=1)
+                    except subprocess.TimeoutExpired as drain_exc:
+                        stdout = _coerce_text(drain_exc.stdout if drain_exc.stdout is not None else exc.stdout)
+                        stderr = _coerce_text(drain_exc.stderr if drain_exc.stderr is not None else exc.stderr)
+                        # POSIX has no pipe reader threads that could block close().
+                        if os.name != "nt":
+                            proc.stdout.close()
+                            proc.stderr.close()
+                        proc.poll()
             except BaseException:
                 _kill_process_tree(proc)
                 try:
@@ -229,6 +287,22 @@ def run_cli_harness(
         error_code, error = "CLI_BINARY_NOT_FOUND", f"Harness executable for {spec.name} was not found."
     except OSError as exc:
         error_code, error = "CLI_OS_ERROR", redact(f"Harness could not run: {exc}", max_chars=300)
+    finally:
+        if deadline_file is not None:
+            try:
+                deadline_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    if not handoff_yielded:
+        try:
+            ho_file = workspace / handoff_path
+            if ho_file.is_file() and not ho_file.is_symlink():
+                ho_txt = ho_file.read_text(encoding="utf-8", errors="ignore").lower()
+                if "relay_stump_yield" in ho_txt or "## stump handoff" in ho_txt:
+                    handoff_yielded = True
+        except OSError:
+            pass
 
     changes = None
     if before is not None:
@@ -244,5 +318,5 @@ def run_cli_harness(
         metadata = replace(metadata, returned_model=None)
     return CliHarnessResult(
         exit_code, timed_out, metadata, redact(stdout, max_chars=300), redact(stderr, max_chars=300),
-        changes, error_code, error,
+        changes, error_code, error, handoff_yielded=handoff_yielded, grace_used=grace_used,
     )
