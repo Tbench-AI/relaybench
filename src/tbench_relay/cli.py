@@ -22,6 +22,12 @@ from .contracts import (
 from .eval import EVALUATION_DRIVERS, run_evaluation
 from .handoff import DEFAULT_HANDOFF_MAX_BYTES, HANDOFF_TEMPLATE, audit_handoff
 from .handoff_metrics import analyze_handoff_metrics, diff_handoffs
+from .intent import (
+    IntentLedger,
+    SymbolTarget,
+    resolve_default_store,
+    verify_declared_scope,
+)
 from .magrpo import export_magrpo_jsonl
 from .models import MODEL_REGISTRY
 from .pr_comment import check_contracts, handoff_gate_passed, post_or_update_pr_comment, render_pr_comment
@@ -799,7 +805,118 @@ def build_parser() -> argparse.ArgumentParser:
     p_lb.add_argument("--out", help="Optional output file path.")
     p_lb.set_defaults(func=_cmd_leaderboard)
 
+    p_in = sub.add_parser("intent", help="Pre-edit semantic intent coordination and post-edit AST scope verification.")
+    in_sub = p_in.add_subparsers(dest="intent_cmd", required=True)
+
+    p_id = in_sub.add_parser("declare", help="Declare an agent's intended file/symbol edits.")
+    p_id.add_argument("--agent", required=True)
+    p_id.add_argument("--stage", default="default")
+    p_id.add_argument("--machine", default="local")
+    p_id.add_argument("--summary", default="")
+    p_id.add_argument("--target", action="append", required=True, help="Target spec file.py::Symbol=read|extend|modify|replace|delete")
+    p_id.add_argument("--ttl-sec", type=int, default=7200)
+    p_id.add_argument("--store", help="Path to SQLite intent ledger (default: .git/relay-intent.db).")
+    p_id.set_defaults(func=_cmd_intent)
+
+    p_ic = in_sub.add_parser("check", help="Detect semantic intent collisions across active agents.")
+    p_ic.add_argument("--store", help="Path to SQLite intent ledger.")
+    p_ic.add_argument("--fail-on", choices=["none", "critical", "high"], default="none")
+    p_ic.add_argument("--json", action="store_true")
+    p_ic.set_defaults(func=_cmd_intent)
+
+    p_iv = in_sub.add_parser("verify-scope", help="Verify actual Python AST edits are covered by declared intent.")
+    p_iv.add_argument("--agent", required=True)
+    p_iv.add_argument("--root", default=".")
+    p_iv.add_argument("--base-ref", default="HEAD")
+    p_iv.add_argument("--store", help="Path to SQLite intent ledger.")
+    p_iv.add_argument("--json", action="store_true")
+    p_iv.set_defaults(func=_cmd_intent)
+
+    p_is = in_sub.add_parser("sync", help="Export or import a zero-source SHA-256 intent sync bundle.")
+    p_is.add_argument("--export", dest="export_path", help="Export bundle JSON path.")
+    p_is.add_argument("--import", dest="import_path", help="Import bundle JSON path.")
+    p_is.add_argument("--store", help="Path to SQLite intent ledger.")
+    p_is.set_defaults(func=_cmd_intent)
+
+    p_il = in_sub.add_parser("list", help="List declared intent plans.")
+    p_il.add_argument("--all", action="store_true", help="Include expired/inactive plans.")
+    p_il.add_argument("--store", help="Path to SQLite intent ledger.")
+    p_il.set_defaults(func=_cmd_intent)
+
+    p_ix = in_sub.add_parser("clear", help="Clear declared intent plans.")
+    p_ix.add_argument("--agent", help="Only clear plans for this agent ID.")
+    p_ix.add_argument("--store", help="Path to SQLite intent ledger.")
+    p_ix.set_defaults(func=_cmd_intent)
+
     return parser
+
+
+def _cmd_intent(args: argparse.Namespace) -> int:
+    store = Path(args.store) if getattr(args, "store", None) else resolve_default_store()
+    ledger = IntentLedger(store)
+    sub = args.intent_cmd
+    if sub == "declare":
+        targets = [SymbolTarget.from_spec(t) for t in args.target]
+        plan = ledger.declare_plan(
+            agent_id=args.agent,
+            stage_id=args.stage,
+            machine_id=args.machine,
+            summary=args.summary or "",
+            targets=targets,
+            ttl_sec=args.ttl_sec,
+        )
+        _emit_output(json.dumps(plan.to_dict(), indent=2), None)
+        return 0
+    if sub == "check":
+        conflicts = ledger.detect_conflicts()
+        payload = {"ok": len(conflicts) == 0, "conflict_count": len(conflicts), "conflicts": conflicts}
+        if args.json:
+            _emit_output(json.dumps(payload, indent=2), None)
+        else:
+            if not conflicts:
+                _emit_output("RELAYBENCH   Intent check: CLEAN (0 semantic conflicts)", None)
+            else:
+                lines = [f"RELAYBENCH   Intent check: {len(conflicts)} conflict(s)"]
+                for c in conflicts:
+                    lines.append(f"  [{c['severity']}] {c['kind']} on {c['file_path']}::{c['symbol_name']}")
+                _emit_output("\n".join(lines), None)
+        if args.fail_on == "critical" and any(c["severity"] == "CRITICAL" for c in conflicts):
+            return 1
+        if args.fail_on == "high" and conflicts:
+            return 1
+        return 0
+    if sub == "verify-scope":
+        report = verify_declared_scope(ledger, args.agent, Path(args.root), base_ref=args.base_ref)
+        if args.json:
+            _emit_output(json.dumps(report, indent=2), None)
+        else:
+            status = "PASS" if report["ok"] else "FAIL"
+            lines = [f"RELAYBENCH   Scope check for {args.agent}: {status} ({report['checked_symbols']} symbol(s) checked)"]
+            for u in report["undeclared_edits"]:
+                lines.append(f"  [HIGH] undeclared_edit ({u['change']}) on {u['file_path']}::{u['symbol_name']}")
+            _emit_output("\n".join(lines), None)
+        return 0 if report["ok"] else 1
+    if sub == "sync":
+        if bool(args.export_path) == bool(args.import_path):
+            raise ValueError("Specify exactly one of --export or --import")
+        if args.export_path:
+            bundle = ledger.export_sync_bundle()
+            Path(args.export_path).write_text(json.dumps(bundle, indent=2) + "\n", encoding="utf-8")
+            _emit_output(json.dumps({"exported": bundle["plan_count"], "out": args.export_path, "bundle_sha256": bundle["bundle_sha256"]}), None)
+            return 0
+        raw = json.loads(Path(args.import_path).read_text(encoding="utf-8"))
+        res = ledger.import_sync_bundle(raw)
+        _emit_output(json.dumps(res), None)
+        return 0
+    if sub == "list":
+        plans = [p.to_dict() for p in ledger.list_plans(active_only=not args.all)]
+        _emit_output(json.dumps({"plans": plans}, indent=2), None)
+        return 0
+    if sub == "clear":
+        removed = ledger.clear_plans(agent_id=args.agent)
+        _emit_output(json.dumps({"removed": removed}), None)
+        return 0
+    raise ValueError(f"Unknown intent subcommand: {sub}")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
