@@ -225,11 +225,6 @@ def run_cli_harness(
                         deadline_file.write_text("HANDOFF_DEADLINE\n", encoding="utf-8")
                     except OSError:
                         pass
-                    if os.name != "nt":
-                        try:
-                            os.killpg(proc.pid, signal.SIGTERM)
-                        except (ProcessLookupError, PermissionError):
-                            pass
                     try:
                         stdout, stderr = proc.communicate(timeout=eff_grace)
                     except subprocess.TimeoutExpired as drain_exc:
