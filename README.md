@@ -113,6 +113,8 @@ relaybench verify --suite ledger-settlement-relay --sandbox docker
 | `relaybench verify-submission <submission.json>` | Verify schema, leak hygiene, metric recomputation, provenance rules, and the SHA-256 integrity digest |
 | `relaybench contract check <file.relay> [--engine stdlib\|z3]` | Statically prove sender `ensures` guarantees imply recipient `requires` constraints with concrete counterexamples, including budgets, stage ordering, and non-regression thresholds ([docs/contracts.md](docs/contracts.md)) |
 | `relaybench contract verify <file.relay> --run run.json --suite <slug> --stage <id> [--pins pins.json]` | Enforce executable handoff contracts against RelayBench grader evidence and optional Redbox `verify-pins` JSON |
+| `relaybench verify-crucible <controls.json> [--oracle oracle.py --alt alt.py --max-jaccard 0.35]` | Validate clean-room Crucible control matrices (`starter=0`, `oracle=1`, `alt=1`, `regrade_diff=0`, 100% ablations caught) and oracle/alt token Jaccard independence |
+| `relaybench leaderboard <entries.json> [--format markdown\|json]` | Rank multi-agent and cross-harness runs by pass rate, rewrite churn, and cost per solved stage |
 | `relaybench intent declare\|check\|verify-scope\|sync\|list\|clear` | Pre-edit semantic symbol-conflict ledger (WAL SQLite + zero-source SHA-256 cross-machine sync) and post-edit Python AST scope guard ([docs/intent_coordination.md](docs/intent_coordination.md)) |
 
 ---
