@@ -113,8 +113,13 @@ relaybench verify --suite ledger-settlement-relay --sandbox docker
 | `relaybench verify-submission <submission.json>` | Verify schema, leak hygiene, metric recomputation, provenance rules, and the SHA-256 integrity digest |
 | `relaybench contract check <file.relay> [--engine stdlib\|z3]` | Statically prove sender `ensures` guarantees imply recipient `requires` constraints with concrete counterexamples, including budgets, stage ordering, and non-regression thresholds ([docs/contracts.md](docs/contracts.md)) |
 | `relaybench contract verify <file.relay> --run run.json --suite <slug> --stage <id> [--pins pins.json]` | Enforce executable handoff contracts against RelayBench grader evidence and optional Redbox `verify-pins` JSON |
+| `relaybench intent declare\|check\|verify-scope\|sync\|list\|clear` | Pre-edit semantic symbol-conflict ledger (WAL SQLite + zero-source SHA-256 cross-machine sync) and post-edit Python AST scope guard ([docs/intent_coordination.md](docs/intent_coordination.md)) |
 
 ---
+
+## `relay-0.2` 5-Stage Cross-Model Relay Standard
+
+The latest RelayBench `v6.0.0` benchmark family (`01–06`) enforces true heterogeneous 5-stage handoffs (`gpt-6.3-astra (max) -> gpt-6.2-sol (max) -> Gemini Neon (XHigh) -> Gemini Carbon (High) -> Gemini Hydrogen (XHigh)`, `3600s` per stage) with ephemeral stage-boundary contracts deleted between shifts, cryptographically signed load-bearing `HANDOFF.md` verified by `neg-handoff-ablated == 0`, and independent `alt-solution` token Jaccard `< 0.35`. See [docs/intent_coordination.md](docs/intent_coordination.md).
 
 ## Run fan-out stages in parallel git worktrees
 
