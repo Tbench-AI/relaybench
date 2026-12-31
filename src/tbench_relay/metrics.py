@@ -92,6 +92,15 @@ def is_clean_pass(trial: Mapping[str, Any], *, pass_threshold: float = 1.0 - 1e-
     return True
 
 
+def is_recovery_pass(trial: Mapping[str, Any], *, pass_threshold: float = 1.0 - 1e-9) -> bool:
+    """Return True if a trial passed strictly OR recovered cleanly after an intermediate stump/timeout."""
+    if is_clean_pass(trial, pass_threshold=pass_threshold):
+        return True
+    if trial.get("grader_ok") is False or trial.get("protected_files_intact") is False:
+        return False
+    return bool(trial.get("chain_recovery_pass") is True)
+
+
 def wilson_95(successes: int, trials: int) -> dict[str, Any]:
     """Exact 95% Wilson score confidence interval."""
     if trials <= 0:
@@ -204,8 +213,15 @@ def aggregate_task_trials(trials: Sequence[Mapping[str, Any]], *, k: int | None 
         for lid, vals in per_leg_scores.items()
     ]
 
+    recovery_passes = sum(1 for t in trials if is_recovery_pass(t))
+    recovered_from_stump_count = sum(1 for t in trials if bool(t.get("recovered_from_stump")))
+
     return {
         **rel,
+        "strict_passes": rel["passes"],
+        "chain_recovery_passes": recovery_passes,
+        "chain_recovery_pass_rate": round(recovery_passes / float(len(trials)), 4),
+        "recovered_from_stump_count": recovered_from_stump_count,
         "valid_trials": sum(1 for t in trials if is_trial_valid(t)),
         "total_cost_usd": round(sum(costs), 6),
         "mean_cost_usd": round(sum(costs) / len(costs), 6),

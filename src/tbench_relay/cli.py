@@ -282,6 +282,10 @@ def _cmd_eval(args: argparse.Namespace) -> int:
         max_budget_usd=args.max_budget_usd,
         skip_preflight=bool(args.skip_preflight),
         stage_timeout_sec=args.stage_timeout,
+        chain_timeout_sec=args.chain_timeout,
+        handoff_grace_sec=args.handoff_grace,
+        allow_stage_recovery=args.allow_stage_recovery,
+        profile=args.profile,
         out_dir=Path(args.out_dir) if args.out_dir else None,
     )
     if args.out or args.format == "json":
@@ -294,6 +298,10 @@ def _cmd_eval(args: argparse.Namespace) -> int:
             f"             Driver={ex['driver_actual']}  Sandbox={ex['worker_sandbox']}  Coverage={ex['coverage']}  Provenance={ex['provenance']}",
             f"             Mean Partial Credit={ov['mean_partial_credit'] * 100:.1f}%  Pass@1={ov['pass_at_1_rate'] * 100:.1f}%  Spend=${ex['total_spend_usd']:.4f}  Leaderboard Eligible={ex['leaderboard_eligible']}",
         ]
+        if ex.get("chain_timeout_sec") is not None or ex.get("profile") or ov.get("recovered_from_stump_count"):
+            lines.append(
+                f"             Profile={ex.get('profile') or 'custom'}  ChainTimeout={ex.get('chain_timeout_sec')}s  HandoffGrace={ex.get('handoff_grace_sec', 0)}s  RecoveryPass={ov.get('chain_recovery_pass_rate', ov['pass_at_1_rate']) * 100:.1f}%  RecoveredFromStump={ov.get('recovered_from_stump_count', 0)}"
+            )
         if ex["topology_actual"] == "swarm_worktree":
             lines.append(
                 f"             Topology=swarm_worktree  Fan-out Stages={ex['swarm_fanout_stages']}  Merge Conflicts={ex['merge_conflicts_total']}  Semantic Merge={ex['semantic_merge_scores']}  Clean Worktrees={ex['cleanup_deterministic']}"
@@ -696,7 +704,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_ev.add_argument("--api-base-url", default=DEFAULT_OPENROUTER_CHAT_URL)
     p_ev.add_argument("--max-budget-usd", type=float, default=None, help="Hard cumulative spending cap for live API runs. Paid fan-out workers then run one at a time.")
     p_ev.add_argument("--skip-preflight", action="store_true", help="Skip live OpenRouter /api/v1/models preflight check.")
-    p_ev.add_argument("--stage-timeout", type=float, default=300.0, help="Per-stage wall-clock timeout in seconds (e.g. 3600 for 1-hour legs).")
+    p_ev.add_argument("--profile", choices=["standard", "long_horizon"], default=None, help="Named timeout/handoff profile (standard=5h/5x1h, long_horizon=16h pool + 5m handoff grace + recovery scoring).")
+    p_ev.add_argument("--stage-timeout", type=float, default=None, help="Per-stage wall-clock timeout override in seconds (defaults to profile cap or 300s).")
+    p_ev.add_argument("--chain-timeout", type=float, default=None, help="Shared total wall-clock timeout across all stages of a trial in seconds (e.g. 57600 for 16h).")
+    p_ev.add_argument("--handoff-grace", type=float, default=None, help="Soft grace window before hard kill to let a stumped stage flush HANDOFF.md (e.g. 300s).")
+    p_ev.add_argument("--allow-stage-recovery", action="store_true", default=None, help="Mark recovered trials RECOVERED_PASS when final stage passes after an intermediate stump/timeout.")
     p_ev.add_argument("--format", choices=["terminal", "json"], default="terminal")
     p_ev.add_argument("--out", help="Write evaluation JSON artifact.")
     p_ev.add_argument("--out-dir", help="Write run_report.json and any CLI stage artifacts to this directory.")
