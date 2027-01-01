@@ -11,14 +11,28 @@ from typing import Any
 
 from . import __version__
 from .audit import audit_transcript, render_audit_terminal
+from .crucible import verify_crucible_summary
+from .leaderboard import build_leaderboard_rows, render_leaderboard_markdown
 from .contracts import (
     CONTRACT_SCHEMA_VERSION,
     check_contract_static,
     parse_contract_file,
     verify_contract_runtime,
 )
+from .contracts.graph import (
+    build_contract_graph,
+    render_contract_graph_dot,
+    render_contract_graph_mermaid,
+)
 from .eval import EVALUATION_DRIVERS, run_evaluation
 from .handoff import DEFAULT_HANDOFF_MAX_BYTES, HANDOFF_TEMPLATE, audit_handoff
+from .handoff_metrics import analyze_handoff_metrics, diff_handoffs
+from .intent import (
+    IntentLedger,
+    SymbolTarget,
+    resolve_default_store,
+    verify_declared_scope,
+)
 from .magrpo import export_magrpo_jsonl
 from .models import MODEL_REGISTRY
 from .pareto import compute_pareto_frontier, render_pareto_markdown
@@ -274,6 +288,10 @@ def _cmd_eval(args: argparse.Namespace) -> int:
         max_budget_usd=args.max_budget_usd,
         skip_preflight=bool(args.skip_preflight),
         stage_timeout_sec=args.stage_timeout,
+        chain_timeout_sec=args.chain_timeout,
+        handoff_grace_sec=args.handoff_grace,
+        allow_stage_recovery=args.allow_stage_recovery,
+        profile=args.profile,
         out_dir=Path(args.out_dir) if args.out_dir else None,
     )
     if args.out or args.format == "json":
@@ -286,6 +304,10 @@ def _cmd_eval(args: argparse.Namespace) -> int:
             f"             Driver={ex['driver_actual']}  Sandbox={ex['worker_sandbox']}  Coverage={ex['coverage']}  Provenance={ex['provenance']}",
             f"             Mean Partial Credit={ov['mean_partial_credit'] * 100:.1f}%  Pass@1={ov['pass_at_1_rate'] * 100:.1f}%  Spend=${ex['total_spend_usd']:.4f}  Leaderboard Eligible={ex['leaderboard_eligible']}",
         ]
+        if ex.get("chain_timeout_sec") is not None or ex.get("profile") or ov.get("recovered_from_stump_count"):
+            lines.append(
+                f"             Profile={ex.get('profile') or 'custom'}  ChainTimeout={ex.get('chain_timeout_sec')}s  HandoffGrace={ex.get('handoff_grace_sec', 0)}s  RecoveryPass={ov.get('chain_recovery_pass_rate', ov['pass_at_1_rate']) * 100:.1f}%  RecoveredFromStump={ov.get('recovered_from_stump_count', 0)}"
+            )
         if ex["topology_actual"] == "swarm_worktree":
             lines.append(
                 f"             Topology=swarm_worktree  Fan-out Stages={ex['swarm_fanout_stages']}  Merge Conflicts={ex['merge_conflicts_total']}  Semantic Merge={ex['semantic_merge_scores']}  Clean Worktrees={ex['cleanup_deterministic']}"
@@ -511,6 +533,65 @@ def _cmd_pareto(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_contract_graph(args: argparse.Namespace) -> int:
+    paths = [Path(p) for p in args.path]
+    graph = build_contract_graph(paths, engine=args.engine)
+    if args.format == "json":
+        _emit_output(json.dumps(graph, indent=2), args.out)
+    elif args.format == "dot":
+        _emit_output(render_contract_graph_dot(graph), args.out)
+    else:
+        _emit_output(render_contract_graph_mermaid(graph), args.out)
+    return 0 if (graph["all_contracts_ok"] and not graph["has_cycles"]) else 1
+
+
+def _cmd_analyze_handoff(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve() if args.root else None
+    text = Path(args.path).read_text(encoding="utf-8")
+    if args.diff:
+        other_text = Path(args.diff).read_text(encoding="utf-8")
+        res = diff_handoffs(
+            text,
+            other_text,
+            before_label=args.path,
+            after_label=args.diff,
+            root=root,
+        )
+        if args.format == "json":
+            _emit_output(json.dumps(res, indent=2), args.out)
+            return 0
+        lines = [
+            f"RELAYBENCH   Handoff diff ({args.path} -> {args.diff})",
+            f"  Score delta   : {res['score_delta']:+d} ({res['before']['static_score']} -> {res['after']['static_score']})",
+            f"  Size delta    : {res['bytes_delta']:+d} B ({res['before']['bytes']} -> {res['after']['bytes']} B)",
+            f"  Tokens delta  : {res['tokens_delta']:+d} ({res['before']['estimated_tokens']} -> {res['after']['estimated_tokens']})",
+        ]
+        if res["added_sections"]:
+            lines.append(f"  Added sections: {', '.join(res['added_sections'])}")
+        if res["removed_sections"]:
+            lines.append(f"  Removed secs  : {', '.join(res['removed_sections'])}")
+        if res["unified_diff"]:
+            lines.append("")
+            lines.append(res["unified_diff"].rstrip())
+        _emit_output("\n".join(lines) + "\n", args.out)
+        return 0
+
+    metrics = analyze_handoff_metrics(text, root=root, max_bytes=args.max_bytes)
+    if args.format == "json":
+        _emit_output(json.dumps(metrics, indent=2), args.out)
+        return 0
+    lines = [
+        f"RELAYBENCH   Handoff analysis: {args.path}",
+        f"  Static score     : {metrics['static_score']}/100",
+        f"  Size / Budget    : {metrics['bytes']} / {metrics['max_bytes']} B ({metrics['budget_utilization_pct']}%)",
+        f"  Estimated tokens : ~{metrics['estimated_tokens']} tokens",
+        f"  Grounding density: {metrics['grounding_density']} code refs/line ({metrics['code_references']} total)",
+        f"  Sections         : {len(metrics['sections'])}",
+    ]
+    _emit_output("\n".join(lines) + "\n", args.out)
+    return 0
+
+
 def _cmd_audit(args: argparse.Namespace) -> int:
     res = audit_transcript(
         Path(args.path),
@@ -523,6 +604,43 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     else:
         _emit_output(render_audit_terminal(res), args.out)
     return 0 if res["clean_room"] else 1
+
+
+def _cmd_verify_crucible(args: argparse.Namespace) -> int:
+    raw = json.loads(Path(args.controls).read_text(encoding="utf-8"))
+    controls = raw["controls"] if isinstance(raw, dict) and "controls" in raw else raw
+    oracle_text = Path(args.oracle).read_text(encoding="utf-8") if args.oracle else None
+    alt_text = Path(args.alt).read_text(encoding="utf-8") if args.alt else None
+    res = verify_crucible_summary(
+        controls,
+        oracle_text=oracle_text,
+        alt_text=alt_text,
+        max_jaccard=args.max_jaccard,
+    )
+    if args.format == "json":
+        _emit_output(json.dumps(res, indent=2) + "\n", args.out)
+    else:
+        status = "PASS" if res["valid"] else "FAIL"
+        jacc = f"{res['token_jaccard']:.4f}" if res["token_jaccard"] is not None else "-"
+        lines = [
+            f"RELAYBENCH   Crucible Gate: {status} ({res['passed_controls']}/{res['total_controls']} controls, "
+            f"ablations={res['ablations_caught']}/{res['ablations_total']}, regrade_diff={res['regrade_diff']}, jaccard={jacc})",
+        ]
+        for err in res["errors"]:
+            lines.append(f"             ERROR: {err}")
+        _emit_output("\n".join(lines) + "\n", args.out)
+    return 0 if res["valid"] else 1
+
+
+def _cmd_leaderboard(args: argparse.Namespace) -> int:
+    raw = json.loads(Path(args.input).read_text(encoding="utf-8"))
+    entries = raw["entries"] if isinstance(raw, dict) and "entries" in raw else raw
+    rows = build_leaderboard_rows(entries)
+    if args.format == "json":
+        _emit_output(json.dumps({"rows": rows}, indent=2) + "\n", args.out)
+    else:
+        _emit_output(render_leaderboard_markdown(rows, title=args.title), args.out)
+    return 0
 
 
 def _cmd_verify_submission(args: argparse.Namespace) -> int:
@@ -626,7 +744,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_ev.add_argument("--api-base-url", default=DEFAULT_OPENROUTER_CHAT_URL)
     p_ev.add_argument("--max-budget-usd", type=float, default=None, help="Hard cumulative spending cap for live API runs. Paid fan-out workers then run one at a time.")
     p_ev.add_argument("--skip-preflight", action="store_true", help="Skip live OpenRouter /api/v1/models preflight check.")
-    p_ev.add_argument("--stage-timeout", type=float, default=300.0, help="Per-stage wall-clock timeout in seconds (e.g. 3600 for 1-hour legs).")
+    p_ev.add_argument("--profile", choices=["standard", "long_horizon"], default=None, help="Named timeout/handoff profile (standard=5h/5x1h, long_horizon=16h pool + 5m handoff grace + recovery scoring).")
+    p_ev.add_argument("--stage-timeout", type=float, default=None, help="Per-stage wall-clock timeout override in seconds (defaults to profile cap or 300s).")
+    p_ev.add_argument("--chain-timeout", type=float, default=None, help="Shared total wall-clock timeout across all stages of a trial in seconds (e.g. 57600 for 16h).")
+    p_ev.add_argument("--handoff-grace", type=float, default=None, help="Soft grace window before hard kill to let a stumped stage flush HANDOFF.md (e.g. 300s).")
+    p_ev.add_argument("--allow-stage-recovery", action="store_true", default=None, help="Mark recovered trials RECOVERED_PASS when final stage passes after an intermediate stump/timeout.")
     p_ev.add_argument("--format", choices=["terminal", "json"], default="terminal")
     p_ev.add_argument("--out", help="Write evaluation JSON artifact.")
     p_ev.add_argument("--out-dir", help="Write run_report.json and any CLI stage artifacts to this directory.")
@@ -701,6 +823,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_cv.add_argument("--out", help="Optional output file path.")
     p_cv.set_defaults(func=_cmd_contract)
 
+    p_cg = ct_sub.add_parser("graph", help="Export a multi-agent .relay contract dependency graph (Mermaid, DOT, or JSON) with cycle detection.")
+    p_cg.add_argument("path", nargs="+", help="Path(s) to .relay contract file(s).")
+    p_cg.add_argument("--engine", choices=["stdlib", "z3"], default="stdlib")
+    p_cg.add_argument("--format", choices=["mermaid", "dot", "json"], default="mermaid")
+    p_cg.add_argument("--out", help="Optional output file path.")
+    p_cg.set_defaults(func=_cmd_contract_graph)
+
     p_au = sub.add_parser("audit", help="Audit a JSONL agent transcript for clean-room evaluation violations.")
     p_au.add_argument("path", help="Path to JSONL agent transcript.")
     p_au.add_argument("--container", help="Expected isolated container name for shell commands.")
@@ -716,7 +845,143 @@ def build_parser() -> argparse.ArgumentParser:
     p_pa.add_argument("--out", help="Optional output file path.")
     p_pa.set_defaults(func=_cmd_pareto)
 
+    p_ah = sub.add_parser("analyze-handoff", help="Analyze HANDOFF.md token efficiency, section density, and cross-shift diffs.")
+    p_ah.add_argument("path", help="Path to HANDOFF.md file.")
+    p_ah.add_argument("--diff", help="Optional second HANDOFF.md to compute cross-shift quality/token diff.")
+    p_ah.add_argument("--root", help="Optional workspace root for file-path grounding checks.")
+    p_ah.add_argument("--max-bytes", type=int, default=DEFAULT_HANDOFF_MAX_BYTES)
+    p_ah.add_argument("--format", choices=["terminal", "json"], default="terminal")
+    p_ah.add_argument("--out", help="Optional output file path.")
+    p_ah.set_defaults(func=_cmd_analyze_handoff)
+
+    p_vc = sub.add_parser("verify-crucible", help="Validate a Crucible control matrix (starter/oracle/alt/regrade/ablations) and token Jaccard independence.")
+    p_vc.add_argument("controls", help="Path to JSON file containing a controls list or {\"controls\": [...]}.")
+    p_vc.add_argument("--oracle", help="Optional path to oracle solution source for token Jaccard check.")
+    p_vc.add_argument("--alt", help="Optional path to alt-solution source for token Jaccard check.")
+    p_vc.add_argument("--max-jaccard", type=float, default=0.35, help="Strict upper bound for oracle vs alt token Jaccard (default: 0.35).")
+    p_vc.add_argument("--format", choices=["terminal", "json"], default="terminal")
+    p_vc.add_argument("--out", help="Optional output file path.")
+    p_vc.set_defaults(func=_cmd_verify_crucible)
+
+    p_lb = sub.add_parser("leaderboard", help="Rank multi-agent / cross-harness results by pass rate, rewrite churn, and cost per solved stage.")
+    p_lb.add_argument("input", help="Path to JSON file containing entries list or {\"entries\": [...]}.")
+    p_lb.add_argument("--title", default="RelayBench Multi-Agent Handoff Leaderboard")
+    p_lb.add_argument("--format", choices=["markdown", "json"], default="markdown")
+    p_lb.add_argument("--out", help="Optional output file path.")
+    p_lb.set_defaults(func=_cmd_leaderboard)
+
+    p_in = sub.add_parser("intent", help="Pre-edit semantic intent coordination and post-edit AST scope verification.")
+    in_sub = p_in.add_subparsers(dest="intent_cmd", required=True)
+
+    p_id = in_sub.add_parser("declare", help="Declare an agent's intended file/symbol edits.")
+    p_id.add_argument("--agent", required=True)
+    p_id.add_argument("--stage", default="default")
+    p_id.add_argument("--machine", default="local")
+    p_id.add_argument("--summary", default="")
+    p_id.add_argument("--target", action="append", required=True, help="Target spec file.py::Symbol=read|extend|modify|replace|delete")
+    p_id.add_argument("--ttl-sec", type=int, default=7200)
+    p_id.add_argument("--store", help="Path to SQLite intent ledger (default: .git/relay-intent.db).")
+    p_id.set_defaults(func=_cmd_intent)
+
+    p_ic = in_sub.add_parser("check", help="Detect semantic intent collisions across active agents.")
+    p_ic.add_argument("--store", help="Path to SQLite intent ledger.")
+    p_ic.add_argument("--fail-on", choices=["none", "critical", "high"], default="none")
+    p_ic.add_argument("--json", action="store_true")
+    p_ic.set_defaults(func=_cmd_intent)
+
+    p_iv = in_sub.add_parser("verify-scope", help="Verify actual Python AST edits are covered by declared intent.")
+    p_iv.add_argument("--agent", required=True)
+    p_iv.add_argument("--root", default=".")
+    p_iv.add_argument("--base-ref", default="HEAD")
+    p_iv.add_argument("--store", help="Path to SQLite intent ledger.")
+    p_iv.add_argument("--json", action="store_true")
+    p_iv.set_defaults(func=_cmd_intent)
+
+    p_is = in_sub.add_parser("sync", help="Export or import a zero-source SHA-256 intent sync bundle.")
+    p_is.add_argument("--export", dest="export_path", help="Export bundle JSON path.")
+    p_is.add_argument("--import", dest="import_path", help="Import bundle JSON path.")
+    p_is.add_argument("--store", help="Path to SQLite intent ledger.")
+    p_is.set_defaults(func=_cmd_intent)
+
+    p_il = in_sub.add_parser("list", help="List declared intent plans.")
+    p_il.add_argument("--all", action="store_true", help="Include expired/inactive plans.")
+    p_il.add_argument("--store", help="Path to SQLite intent ledger.")
+    p_il.set_defaults(func=_cmd_intent)
+
+    p_ix = in_sub.add_parser("clear", help="Clear declared intent plans.")
+    p_ix.add_argument("--agent", help="Only clear plans for this agent ID.")
+    p_ix.add_argument("--store", help="Path to SQLite intent ledger.")
+    p_ix.set_defaults(func=_cmd_intent)
+
     return parser
+
+
+def _cmd_intent(args: argparse.Namespace) -> int:
+    store = Path(args.store) if getattr(args, "store", None) else resolve_default_store()
+    ledger = IntentLedger(store)
+    sub = args.intent_cmd
+    if sub == "declare":
+        targets = [SymbolTarget.from_spec(t) for t in args.target]
+        plan = ledger.declare_plan(
+            agent_id=args.agent,
+            stage_id=args.stage,
+            machine_id=args.machine,
+            summary=args.summary or "",
+            targets=targets,
+            ttl_sec=args.ttl_sec,
+        )
+        _emit_output(json.dumps(plan.to_dict(), indent=2), None)
+        return 0
+    if sub == "check":
+        conflicts = ledger.detect_conflicts()
+        payload = {"ok": len(conflicts) == 0, "conflict_count": len(conflicts), "conflicts": conflicts}
+        if args.json:
+            _emit_output(json.dumps(payload, indent=2), None)
+        else:
+            if not conflicts:
+                _emit_output("RELAYBENCH   Intent check: CLEAN (0 semantic conflicts)", None)
+            else:
+                lines = [f"RELAYBENCH   Intent check: {len(conflicts)} conflict(s)"]
+                for c in conflicts:
+                    lines.append(f"  [{c['severity']}] {c['kind']} on {c['file_path']}::{c['symbol_name']}")
+                _emit_output("\n".join(lines), None)
+        if args.fail_on == "critical" and any(c["severity"] == "CRITICAL" for c in conflicts):
+            return 1
+        if args.fail_on == "high" and conflicts:
+            return 1
+        return 0
+    if sub == "verify-scope":
+        report = verify_declared_scope(ledger, args.agent, Path(args.root), base_ref=args.base_ref)
+        if args.json:
+            _emit_output(json.dumps(report, indent=2), None)
+        else:
+            status = "PASS" if report["ok"] else "FAIL"
+            lines = [f"RELAYBENCH   Scope check for {args.agent}: {status} ({report['checked_symbols']} symbol(s) checked)"]
+            for u in report["undeclared_edits"]:
+                lines.append(f"  [HIGH] undeclared_edit ({u['change']}) on {u['file_path']}::{u['symbol_name']}")
+            _emit_output("\n".join(lines), None)
+        return 0 if report["ok"] else 1
+    if sub == "sync":
+        if bool(args.export_path) == bool(args.import_path):
+            raise ValueError("Specify exactly one of --export or --import")
+        if args.export_path:
+            bundle = ledger.export_sync_bundle()
+            Path(args.export_path).write_text(json.dumps(bundle, indent=2) + "\n", encoding="utf-8")
+            _emit_output(json.dumps({"exported": bundle["plan_count"], "out": args.export_path, "bundle_sha256": bundle["bundle_sha256"]}), None)
+            return 0
+        raw = json.loads(Path(args.import_path).read_text(encoding="utf-8"))
+        res = ledger.import_sync_bundle(raw)
+        _emit_output(json.dumps(res), None)
+        return 0
+    if sub == "list":
+        plans = [p.to_dict() for p in ledger.list_plans(active_only=not args.all)]
+        _emit_output(json.dumps({"plans": plans}, indent=2), None)
+        return 0
+    if sub == "clear":
+        removed = ledger.clear_plans(agent_id=args.agent)
+        _emit_output(json.dumps({"removed": removed}), None)
+        return 0
+    raise ValueError(f"Unknown intent subcommand: {sub}")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
