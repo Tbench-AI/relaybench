@@ -50,6 +50,7 @@ from .report import (
 )
 from .route import plan_budgeted_route
 from .chain_sim import simulate_model_chain
+from .rubric_lint import lint_suite_dir
 from .scaffold import scaffold_new_task
 from .submissions import (
     build_submission_pack,
@@ -705,6 +706,19 @@ def _cmd_verify_submission(args: argparse.Namespace) -> int:
     return 0 if res["valid"] else 1
 
 
+def _cmd_lint_suite(args: argparse.Namespace) -> int:
+    res = lint_suite_dir(Path(args.path))
+    if args.format == "json":
+        _emit_output(json.dumps(res, indent=2), args.out)
+    else:
+        tag = "OK" if res["ok"] else "FAIL"
+        lines = [f"RELAYBENCH   lint-suite {res.get('slug', args.path)} -> {tag} ({res['error_count']} error(s), {res['warning_count']} warning(s))"]
+        for iss in res["issues"]:
+            lines.append(f"  [{iss['severity'].upper():<7}] {iss['code']} {iss['message']}")
+        _emit_output("\n".join(lines) + "\n", args.out)
+    return 0 if res["ok"] else 1
+
+
 def _cmd_compare_stages(args: argparse.Namespace) -> int:
     base_data, _ = load_run_source(args.base)
     cand_data, _ = load_run_source(args.candidate)
@@ -967,6 +981,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_ah.add_argument("--format", choices=["terminal", "json"], default="terminal")
     p_ah.add_argument("--out", help="Optional output file path.")
     p_ah.set_defaults(func=_cmd_analyze_handoff)
+
+    p_ls = sub.add_parser("lint-suite", help="Statically lint a local RelayBench suite directory.")
+    p_ls.add_argument("path", help="Path to local suite directory.")
+    p_ls.add_argument("--format", choices=["terminal", "json"], default="terminal")
+    p_ls.add_argument("--out", help="Optional output file path.")
+    p_ls.set_defaults(func=_cmd_lint_suite)
 
     p_cs = sub.add_parser("compare-stages", help="Compare per-stage pass rates between baseline and candidate eval runs.")
     p_cs.add_argument("candidate", help="Candidate eval JSON path (or demo:candidate).")
