@@ -63,7 +63,15 @@ def verify_crucible_summary(
         if regrade_diff != 0.0:
             errors.append(f"non-deterministic oracle regrade_diff={regrade_diff}")
 
-    ablation_entries = [c for c in controls if str(c.get("name", "")).startswith(("neg-", "ablate-"))]
+    ablation_entries = [
+        c
+        for c in controls
+        if str(c.get("name", "")) != "starter"
+        and (
+            str(c.get("name", "")).startswith(("neg-", "ablate-", "skip-", "no-", "broken-", "wrong-", "tamper-", "corrupt-"))
+            or c.get("expected") == 0
+        )
+    ]
     ablations_caught = sum(1 for c in ablation_entries if c.get("reward") == 0)
     if ablation_entries and ablations_caught != len(ablation_entries):
         errors.append(f"only {ablations_caught}/{len(ablation_entries)} ablations flipped to 0")

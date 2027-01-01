@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
+import tomllib
 from pathlib import Path
 from typing import Any
 
 
 def lint_suite_dir(suite_dir: Path) -> dict[str, Any]:
-    """Statically validate a local RelayBench suite directory for structural integrity."""
+    """Statically validate a local RelayBench suite directory (task.toml or suite_spec.json)."""
     issues: list[dict[str, str]] = []
     if not suite_dir.is_dir():
         return {
@@ -19,23 +20,39 @@ def lint_suite_dir(suite_dir: Path) -> dict[str, Any]:
             "issues": [{"severity": "error", "code": "STE001", "message": f"Suite directory not found: {suite_dir}"}],
         }
 
+    toml_path = suite_dir / "task.toml"
     spec_path = suite_dir / "environment" / "workspace" / "config" / "suite_spec.json"
     if not spec_path.is_file():
         spec_path = suite_dir / "config" / "suite_spec.json"
-    if not spec_path.is_file():
-        issues.append({"severity": "error", "code": "STE002", "message": "Missing suite_spec.json"})
+
+    slug = ""
+    raw_stages: Any = None
+    source_kind = "suite_spec.json"
+
+    if toml_path.is_file():
+        source_kind = "task.toml"
+        try:
+            tdata = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            issues.append({"severity": "error", "code": "STE003", "message": f"Invalid TOML in task.toml: {exc}"})
+            return {"suite_dir": str(suite_dir), "ok": False, "error_count": 1, "warning_count": 0, "issues": issues}
+        slug = str((tdata.get("task") or {}).get("name") or "").strip()
+        raw_stages = (tdata.get("relay") or {}).get("stages")
+    elif spec_path.is_file():
+        try:
+            spec = json.loads(spec_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            issues.append({"severity": "error", "code": "STE003", "message": f"Invalid JSON in suite_spec.json: {exc}"})
+            return {"suite_dir": str(suite_dir), "ok": False, "error_count": 1, "warning_count": 0, "issues": issues}
+        slug = str(spec.get("slug") or "").strip()
+        raw_stages = spec.get("stages")
+    else:
+        issues.append({"severity": "error", "code": "STE002", "message": "Missing task.toml or suite_spec.json"})
         return {"suite_dir": str(suite_dir), "ok": False, "error_count": 1, "warning_count": 0, "issues": issues}
 
-    try:
-        spec = json.loads(spec_path.read_text(encoding="utf-8"))
-    except Exception as exc:
-        issues.append({"severity": "error", "code": "STE003", "message": f"Invalid JSON in suite_spec.json: {exc}"})
-        return {"suite_dir": str(suite_dir), "ok": False, "error_count": 1, "warning_count": 0, "issues": issues}
+    if not slug:
+        issues.append({"severity": "error", "code": "STE004", "message": f"{source_kind} missing non-empty `slug`/`task.name`."})
 
-    if not spec.get("slug"):
-        issues.append({"severity": "error", "code": "STE004", "message": "suite_spec.json missing non-empty `slug`."})
-
-    raw_stages = spec.get("stages")
     stage_count = 0
     if isinstance(raw_stages, int):
         stage_count = raw_stages
@@ -56,9 +73,9 @@ def lint_suite_dir(suite_dir: Path) -> dict[str, Any]:
             timeout = st.get("timeout_sec")
             if timeout is not None and (not isinstance(timeout, (int, float)) or timeout <= 0):
                 issues.append({"severity": "error", "code": "STE008", "message": f"Stage `{sid}` has invalid timeout_sec={timeout!r}."})
-            instr = st.get("instruction_path")
+            instr = st.get("instruction") or st.get("instruction_path")
             if isinstance(instr, str) and not (suite_dir / instr).is_file():
-                issues.append({"severity": "error", "code": "STE009", "message": f"Stage `{sid}` instruction_path missing: {instr}"})
+                issues.append({"severity": "error", "code": "STE009", "message": f"Stage `{sid}` instruction missing: {instr}"})
     else:
         issues.append({"severity": "error", "code": "STE005", "message": "RelayBench suites must define at least 2 stages."})
 
@@ -69,7 +86,8 @@ def lint_suite_dir(suite_dir: Path) -> dict[str, Any]:
     warnings = sum(1 for i in issues if i["severity"] == "warning")
     return {
         "suite_dir": str(suite_dir),
-        "slug": str(spec.get("slug") or suite_dir.name),
+        "slug": slug or suite_dir.name,
+        "source": source_kind,
         "stage_count": stage_count,
         "ok": errors == 0,
         "error_count": errors,

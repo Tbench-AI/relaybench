@@ -49,6 +49,7 @@ from .verify import (
     STATUS_INFRASTRUCTURE_ERROR,
     STATUS_INVALID_RESULT,
     STATUS_PASS,
+    _apply_ephemeral_cleanup,
     _coerce_text,
     _copy_inject_dir,
     _ensure_posix_readable,
@@ -1018,6 +1019,7 @@ def run_evaluation(
                     if trial_ws_tainted or trial_infra_error:
                         trial_completed = False
                         break
+                    ephemeral_deleted = _apply_ephemeral_cleanup(ws, st.get("ephemeral_cleanup"))
                     if st.get("inject_dir"):
                         _copy_inject_dir(suite_dir / st["inject_dir"], ws)
                         for p_rel, p_hash in _hash_protected_files(ws, meta["protected_globs"]).items():
@@ -1259,6 +1261,7 @@ def run_evaluation(
                             "total_tests": grade["total_tests"],
                             "handoff_doc_score": ho_score,
                             "handoff_bytes": ho_bytes,
+                            **({"ephemeral_deleted": ephemeral_deleted} if ephemeral_deleted else {}),
                             "stage_timeout_sec": round(effective_leg_timeout, 3),
                             **({} if chain_remaining is None else {"chain_remaining_sec": round(chain_remaining, 3)}),
                             **({"handoff_yielded": True} if outcome.handoff_yielded else {}),

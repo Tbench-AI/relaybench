@@ -15,7 +15,7 @@ Single-agent benchmarks measure one model in one uninterrupted context window. R
 **Tbench RelayBench** gives you two things out of the box with **zero runtime dependencies** (pure Python 3.11+ stdlib):
 
 1. **A daily developer CLI & GitHub Action for `HANDOFF.md`** - generate, lint, and score repository handoff notes for byte budget (`<=16 KiB`), verified file-path grounding under `--root`, test evidence, internal contradictions, transcript smuggling, and prompt-injection directives.
-2. **A deterministic multi-stage coding handoff benchmark, budget router, and MAGRPO exporter** - ship with 4 verified `public_reference` suites, 9-phase verification (`NOP=0`, `Oracle=1`, protected-file SHA-256 locks, stage ablation, valid/invalid Crucibles, deterministic regrade), strictly binding compute-budget routing, true newline-delimited `.jsonl` MAGRPO rollouts, and a one-command task scaffolding wizard.
+2. **A deterministic multi-stage coding handoff benchmark, budget router, and MAGRPO exporter** - ship with 5 verified `public_reference` suites, 9-phase verification (`NOP=0`, `Oracle=1`, protected-file SHA-256 locks, stage ablation, valid/invalid Crucibles, deterministic regrade), strictly binding compute-budget routing, true newline-delimited `.jsonl` MAGRPO rollouts, and a one-command task scaffolding wizard.
 
 ---
 
@@ -72,7 +72,7 @@ last line of a readable source file in that checkout.
 
 ## Packaged Public Reference Suites
 
-This open-source repository ships four `public_reference` suites (17 additional suites remain privately held out on [relay.tbench.in](https://relay.tbench.in) to prevent training-set contamination):
+This open-source repository ships five `public_reference` suites (17+ additional suites remain privately held out on [relay.tbench.in](https://relay.tbench.in) to prevent training-set contamination):
 
 | Suite | Stages | Topology | Scenario |
 |---|---:|---|---|
@@ -80,8 +80,9 @@ This open-source repository ships four `public_reference` suites (17 additional 
 | `ledger-settlement-relay` | 3 | `sequential` | Integer minor-unit double-entry ledger -> T+1 Decimal FX settlement + closed periods -> torn-WAL recovery |
 | `cross-lab-lora-grad-checkpoint-relay` | 3 | `sequential` | LoRA frozen-base autograd -> token-weighted variable-length microbatch accumulation -> dynamic AMP overflow guard |
 | `antigravity-moe-swarm` | 3 | `swarm_fanout` | Deterministic Top-K MoE router -> Expert-Parallel all-to-all dispatch -> hot-expert FP8 burst mitigation |
+| `microservice-schema-relay` | 3 | `multi_repo` | Cross-repository protobuf/schema contract evolution across independent `api` and `worker` git repositories |
 
-Verify all four suites end-to-end (9 phases each: static check, `NOP=0.0`, cumulative `Oracle=1.0`, protected-file SHA-256 integrity, `HANDOFF.md` hygiene, deterministic regrade, stage ablation, Crucible valid = `1.0`, Crucible saboteur < `1.0`):
+Verify all five suites end-to-end (9 phases each: static check, `NOP=0.0`, cumulative `Oracle=1.0`, protected-file SHA-256 integrity, `HANDOFF.md` hygiene, deterministic regrade, stage ablation, Crucible valid = `1.0`, Crucible saboteur < `1.0`):
 
 ```bash
 relaybench verify --all
@@ -114,6 +115,15 @@ relaybench verify --suite ledger-settlement-relay --sandbox docker
 | `relaybench contract check <file.relay> [--engine stdlib\|z3]` | Statically prove sender `ensures` guarantees imply recipient `requires` constraints with concrete counterexamples, including budgets, stage ordering, and non-regression thresholds ([docs/contracts.md](docs/contracts.md)) |
 | `relaybench contract verify <file.relay> --run run.json --suite <slug> --stage <id> [--pins pins.json]` | Enforce executable handoff contracts against RelayBench grader evidence and optional Redbox `verify-pins` JSON |
 | `relaybench verify-crucible <controls.json> [--oracle oracle.py --alt alt.py --max-jaccard 0.35]` | Validate clean-room Crucible control matrices (`starter=0`, `oracle=1`, `alt=1`, `regrade_diff=0`, 100% ablations caught) and oracle/alt token Jaccard independence |
+| `relaybench check-crucible <oracle.py> <saboteur.py> [--max-jaccard 0.85]` | Check lexical token separation between an oracle solution and a Crucible saboteur/alternative script |
+| `relaybench lint-suite <suite_dir> [--format json]` | Statically lint `task.toml` or `suite_spec.json` schemas, stage IDs, timeouts, and instruction paths |
+| `relaybench compare-stages <base.json> <cand.json>` | Print per-stage regression matrix comparing two evaluation bundles |
+| `relaybench compact-handoff <HANDOFF.md> [--max-bytes 16384]` | Deterministically compact a `HANDOFF.md` document to fit within the byte budget while preserving headings |
+| `relaybench simulate-chain <run.json>` | Monte Carlo handoff retention and cost CI simulator across multi-stage chains |
+| `relaybench audit-dir <dir>` | Batch clean-room JSONL transcript auditor across a directory of agent runs |
+| `relaybench suite-stats <run.json>` | Aggregate per-suite pass rates, latencies, and token budgets |
+| `relaybench pareto-frontier <entries.json>` | Compute non-dominated cost vs. pass-rate Pareto frontier across runs |
+| `relaybench contract graph <file.relay>` | Export a `.relay` handoff contract dependency graph |
 | `relaybench leaderboard <entries.json> [--format markdown\|json]` | Rank multi-agent and cross-harness runs by pass rate, rewrite churn, and cost per solved stage |
 | `relaybench intent declare\|check\|verify-scope\|sync\|list\|clear` | Pre-edit semantic symbol-conflict ledger (WAL SQLite + zero-source SHA-256 cross-machine sync) and post-edit Python AST scope guard ([docs/intent_coordination.md](docs/intent_coordination.md)) |
 

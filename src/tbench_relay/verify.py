@@ -110,10 +110,10 @@ def _make_emitter(fd, nonce):
 _emit = _make_emitter(_res_fd, _nonce)
 del _res_fd, _nonce, _result_path
 
-# Only expose workspace on sys.path AFTER scrubbing env vars and opening the private result fd!
+# Append workspace AFTER stdlib so /workspace/json.py or /workspace/unittest.py can NEVER shadow stdlib!
 _ws_cwd = os.getcwd()
 if _ws_cwd not in sys.path:
-    sys.path.insert(0, _ws_cwd)
+    sys.path.append(_ws_cwd)
 
 try:
     with open(_test_file, "r", encoding="utf-8") as _fh:
@@ -388,6 +388,36 @@ def _init_isolated_repo_workdirs(workspace: Path, repo_paths: Sequence[str]) -> 
             check=False,
         )
         _ensure_posix_readable(rdir)
+
+
+def _apply_ephemeral_cleanup(workspace: Path, rel_paths: Sequence[str] | None) -> list[str]:
+    """Delete stage-boundary ephemeral inputs declared in `ephemeral_cleanup` safely inside workspace."""
+    if not rel_paths:
+        return []
+    ws_root = workspace.resolve()
+    removed: list[str] = []
+    for raw in rel_paths:
+        rel = str(raw).strip().lstrip("/")
+        if not rel or ".." in Path(rel).parts:
+            raise ValueError(f"Unsafe ephemeral_cleanup path: {raw!r}")
+        target = ws_root / rel
+        if target.is_symlink():
+            target.unlink()
+            removed.append(rel)
+            continue
+        if not target.exists():
+            continue
+        resolved = target.resolve()
+        try:
+            resolved.relative_to(ws_root)
+        except ValueError as exc:
+            raise ValueError(f"ephemeral_cleanup target escapes workspace: {raw!r}") from exc
+        if resolved.is_dir():
+            shutil.rmtree(resolved)
+        else:
+            resolved.unlink()
+        removed.append(rel)
+    return removed
 
 
 def _copy_inject_dir(inject_dir: Path, workspace: Path) -> None:
@@ -1037,6 +1067,8 @@ def verify_suite(
         oracle_ws_tainted = False
 
         for idx, st in enumerate(meta["stages"]):
+            if st.get("ephemeral_cleanup"):
+                _apply_ephemeral_cleanup(ws_oracle, st.get("ephemeral_cleanup"))
             if st.get("inject_dir"):
                 _copy_inject_dir(suite_dir / st["inject_dir"], ws_oracle)
                 for p_rel, p_hash in _hash_protected_files(ws_oracle, meta["protected_globs"]).items():
@@ -1183,6 +1215,8 @@ def verify_suite(
         ablate_solves_ok = True
         ablate_tainted = False
         for idx, st in enumerate(meta["stages"]):
+            if st.get("ephemeral_cleanup"):
+                _apply_ephemeral_cleanup(ws_ablate, st.get("ephemeral_cleanup"))
             if st.get("inject_dir"):
                 _copy_inject_dir(suite_dir / st["inject_dir"], ws_ablate)
             if idx < len(meta["stages"]) - 1:
