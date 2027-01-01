@@ -18,9 +18,22 @@ def _parse_manifest(slug: str, toml_text: str, source_kind: str, fs_path: Path |
     raw = tomllib.loads(toml_text)
     task = raw.get("task") or {}
     relay = raw.get("relay") or {}
+    agent = raw.get("agent") or {}
     env = raw.get("environment") or {}
     verifier = raw.get("verifier") or {}
     stages = list(relay.get("stages") or [])
+    raw_profiles = relay.get("profiles") or {}
+    profiles = (
+        {str(k): dict(v) if isinstance(v, dict) else v for k, v in raw_profiles.items()}
+        if isinstance(raw_profiles, dict)
+        else raw_profiles
+    )
+    raw_agent_timeout = agent.get("timeout_sec")
+    agent_timeout_sec = (
+        float(raw_agent_timeout)
+        if raw_agent_timeout is not None and not isinstance(raw_agent_timeout, bool) and isinstance(raw_agent_timeout, (int, float))
+        else raw_agent_timeout
+    )
     raw_repos = list(env.get("repos") or [])
     repos: list[dict[str, Any]] = []
     repo_protected_globs: dict[str, list[str]] = {}
@@ -65,6 +78,8 @@ def _parse_manifest(slug: str, toml_text: str, source_kind: str, fs_path: Path |
             relay.get("regrade_max_diff") if relay.get("regrade_max_diff") is not None else 0.0
         ),
         "default_chain": list(relay.get("default_chain") or []),
+        "agent_timeout_sec": agent_timeout_sec,
+        "profiles": profiles,
         "protected_globs": protected_globs,
         "repos": repos,
         "repo_protected_globs": repo_protected_globs,
