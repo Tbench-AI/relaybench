@@ -52,6 +52,7 @@ from .submissions import (
     render_submission_markdown,
     verify_submission_file,
 )
+from .suite_stats import build_suite_stats_report, render_suite_stats_markdown
 from .suites import discover_suites, select_suites
 from .verify import verify_suites
 
@@ -511,6 +512,21 @@ def _cmd_contract(args: argparse.Namespace) -> int:
     return 0 if res["passed"] else 1
 
 
+def _cmd_suite_stats(args: argparse.Namespace) -> int:
+    rep = build_suite_stats_report(extra_dir=Path(args.dir) if args.dir else None)
+    if args.format == "json":
+        _emit_output(json.dumps(rep, indent=2), args.out)
+    elif args.format == "markdown":
+        _emit_output(render_suite_stats_markdown(rep), args.out)
+    else:
+        lines = [
+            f"RELAYBENCH   Suite telemetry: {rep['total_suites']} suites, {rep['total_stages']} stages (avg {rep['avg_stages_per_suite']}/suite)",
+            f"             Topologies: {rep['by_topology']}",
+        ]
+        _emit_output("\n".join(lines) + "\n", args.out)
+    return 0
+
+
 def _cmd_pareto(args: argparse.Namespace) -> int:
     candidates: list[dict[str, Any]] = []
     for src in args.inputs:
@@ -838,6 +854,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_au.add_argument("--format", choices=["terminal", "json"], default="terminal")
     p_au.add_argument("--out", help="Optional output file path.")
     p_au.set_defaults(func=_cmd_audit)
+
+    p_ss = sub.add_parser("suite-stats", help="Summarize topologies, stage counts, and visibility across discovered suites.")
+    p_ss.add_argument("--dir", help="Optional local suites directory.")
+    p_ss.add_argument("--format", choices=["terminal", "json", "markdown"], default="terminal")
+    p_ss.add_argument("--out", help="Optional output file path.")
+    p_ss.set_defaults(func=_cmd_suite_stats)
 
     p_pa = sub.add_parser("pareto", help="Compute cost-vs-retention Pareto frontier across evaluation run JSONs.")
     p_pa.add_argument("inputs", nargs="+", help="One or more evaluation/summary JSON paths.")
