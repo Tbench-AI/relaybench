@@ -14,7 +14,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-SUPPORTED_SCHEMA_VERSIONS: frozenset[str] = frozenset({"relay-0.1"})
+SUPPORTED_SCHEMA_VERSIONS: frozenset[str] = frozenset({"relay-0.1", "relay-0.2"})
 SUPPORTED_TOPOLOGIES: frozenset[str] = frozenset({"sequential", "swarm_fanout", "swarm_worktree", "multi_repo"})
 _STAGE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
 _DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
@@ -129,6 +129,72 @@ def validate_suite_manifest(meta: Mapping[str, Any]) -> None:
             f"Suite `{slug}` with topology='multi_repo' must declare at least 2 [[environment.repos]] entries."
         )
 
+    agent_timeout_sec = meta.get("agent_timeout_sec")
+    if agent_timeout_sec is not None and (
+        isinstance(agent_timeout_sec, bool)
+        or not isinstance(agent_timeout_sec, (int, float))
+        or not math.isfinite(agent_timeout_sec)
+        or not (1.0 <= float(agent_timeout_sec) <= 86400.0)
+    ):
+        raise ValueError(
+            f"Suite `{slug}` agent.timeout_sec must be in [1, 86400], got {agent_timeout_sec!r}."
+        )
+
+    profiles = meta.get("profiles")
+    if profiles is not None:
+        if not isinstance(profiles, Mapping):
+            raise ValueError(f"Suite `{slug}` relay.profiles must be a mapping of profile tables.")
+        for pname, pcfg in profiles.items():
+            if not isinstance(pcfg, Mapping):
+                raise ValueError(f"Suite `{slug}` relay.profiles.{pname} must be a table/dict.")
+            if pcfg.get("chain_timeout_sec") is not None:
+                cval = pcfg["chain_timeout_sec"]
+                if (
+                    isinstance(cval, bool)
+                    or not isinstance(cval, (int, float))
+                    or not math.isfinite(cval)
+                    or not (1.0 <= float(cval) <= 86400.0)
+                ):
+                    raise ValueError(
+                        f"Suite `{slug}` profile `{pname}` chain_timeout_sec must be in [1, 86400], got {cval!r}."
+                    )
+            for tkey in ("stage_timeout_sec", "stage_timeout_min_sec", "stage_timeout_max_sec"):
+                if pcfg.get(tkey) is not None:
+                    tval = pcfg[tkey]
+                    if (
+                        isinstance(tval, bool)
+                        or not isinstance(tval, (int, float))
+                        or not math.isfinite(tval)
+                        or not (1.0 <= float(tval) <= 57600.0)
+                    ):
+                        raise ValueError(
+                            f"Suite `{slug}` profile `{pname}` {tkey} must be in [1, 57600], got {tval!r}."
+                        )
+            if (
+                pcfg.get("stage_timeout_min_sec") is not None
+                and pcfg.get("stage_timeout_max_sec") is not None
+                and float(pcfg["stage_timeout_min_sec"]) > float(pcfg["stage_timeout_max_sec"])
+            ):
+                raise ValueError(
+                    f"Suite `{slug}` profile `{pname}` stage_timeout_min_sec cannot exceed stage_timeout_max_sec."
+                )
+            if pcfg.get("handoff_grace_sec") is not None:
+                gval = pcfg["handoff_grace_sec"]
+                if (
+                    isinstance(gval, bool)
+                    or not isinstance(gval, (int, float))
+                    or not math.isfinite(gval)
+                    or not (0.0 <= float(gval) <= 1800.0)
+                ):
+                    raise ValueError(
+                        f"Suite `{slug}` profile `{pname}` handoff_grace_sec must be in [0, 1800], got {gval!r}."
+                    )
+            if "allow_stage_recovery" in pcfg and pcfg["allow_stage_recovery"] is not None:
+                if not isinstance(pcfg["allow_stage_recovery"], bool):
+                    raise ValueError(
+                        f"Suite `{slug}` profile `{pname}` allow_stage_recovery must be a boolean."
+                    )
+
     stages = meta.get("stages")
     if not isinstance(stages, list) or not stages:
         raise ValueError(f"Suite `{slug}` must define at least one [[relay.stages]] entry.")
@@ -154,10 +220,10 @@ def validate_suite_manifest(meta: Mapping[str, Any]) -> None:
                 isinstance(tval, bool)
                 or not isinstance(tval, (int, float))
                 or not math.isfinite(tval)
-                or not (1.0 <= float(tval) <= 3600.0)
+                or not (1.0 <= float(tval) <= 57600.0)
             ):
                 raise ValueError(
-                    f"Suite `{slug}` stage `{sid}` timeout_sec must be in [1, 3600], got {tval!r}."
+                    f"Suite `{slug}` stage `{sid}` timeout_sec must be in [1, 57600], got {tval!r}."
                 )
 
 
