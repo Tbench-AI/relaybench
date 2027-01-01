@@ -704,3 +704,23 @@ def verify_git_worktree_support() -> None:
             ) from exc
     if not manager.cleanup_deterministic:
         raise RuntimeError("`git worktree` cleanup is not working; refusing to run an unisolated swarm.")
+
+
+def check_worker_intents(
+    store_path: str | Path,
+    *,
+    protected_globs: Sequence[str] = ("config/suite_spec.json",),
+) -> dict[str, Any]:
+    """Advisory pre-merge semantic intent check for `--topology swarm_worktree` workers."""
+    from .intent import IntentLedger
+
+    ledger = IntentLedger(store_path)
+    conflicts = ledger.detect_conflicts(protected_globs=protected_globs)
+    critical = sum(1 for c in conflicts if c["severity"] == "CRITICAL")
+    high = sum(1 for c in conflicts if c["severity"] == "HIGH")
+    return {
+        "ok": len(conflicts) == 0,
+        "critical_count": critical,
+        "high_count": high,
+        "conflicts": conflicts,
+    }
