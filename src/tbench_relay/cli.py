@@ -28,6 +28,7 @@ from .contracts.graph import (
 from .eval import EVALUATION_DRIVERS, run_evaluation
 from .handoff import DEFAULT_HANDOFF_MAX_BYTES, HANDOFF_TEMPLATE, audit_handoff
 from .handoff_metrics import analyze_handoff_metrics, diff_handoffs
+from .handoff_compress import compact_handoff_text
 from .intent import (
     IntentLedger,
     SymbolTarget,
@@ -702,6 +703,29 @@ def _cmd_verify_submission(args: argparse.Namespace) -> int:
     return 0 if res["valid"] else 1
 
 
+def _cmd_compact_handoff(args: argparse.Namespace) -> int:
+    src = Path(args.path)
+    text = src.read_text(encoding="utf-8")
+    res = compact_handoff_text(text, max_bytes=args.max_bytes)
+    if args.in_place:
+        src.write_text(res["text"], encoding="utf-8", newline="\n")
+    if args.format == "json":
+        payload = {k: v for k, v in res.items() if k != "text"}
+        if args.include_text:
+            payload["text"] = res["text"]
+        _emit_output(json.dumps(payload, indent=2), args.out)
+    elif args.format == "markdown":
+        _emit_output(res["text"], args.out)
+    else:
+        lines = [
+            f"RELAYBENCH   compact-handoff {src.name}",
+            f"  bytes: {res['original_bytes']} -> {res['compacted_bytes']} (saved {res['bytes_saved']} B, limit {args.max_bytes} B)",
+            f"  score: {res['score_before']}/100 -> {res['score_after']}/100 (trimmed {res['trimmed_lines']} lines)",
+        ]
+        _emit_output("\n".join(lines) + "\n", args.out)
+    return 0 if res["within_budget"] else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="relaybench",
@@ -905,6 +929,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_ah.add_argument("--format", choices=["terminal", "json"], default="terminal")
     p_ah.add_argument("--out", help="Optional output file path.")
     p_ah.set_defaults(func=_cmd_analyze_handoff)
+
+    p_ch = sub.add_parser("compact-handoff", help="Compact HANDOFF.md to fit a byte budget while preserving headings and code refs.")
+    p_ch.add_argument("path", help="Path to HANDOFF.md file.")
+    p_ch.add_argument("--max-bytes", type=int, default=DEFAULT_HANDOFF_MAX_BYTES)
+    p_ch.add_argument("--in-place", action="store_true", help="Overwrite the input HANDOFF.md with compacted output.")
+    p_ch.add_argument("--include-text", action="store_true", help="Include compacted text in JSON output.")
+    p_ch.add_argument("--format", choices=["terminal", "json", "markdown"], default="terminal")
+    p_ch.add_argument("--out", help="Optional output file path.")
+    p_ch.set_defaults(func=_cmd_compact_handoff)
 
     p_vc = sub.add_parser("verify-crucible", help="Validate a Crucible control matrix (starter/oracle/alt/regrade/ablations) and token Jaccard independence.")
     p_vc.add_argument("controls", help="Path to JSON file containing a controls list or {\"controls\": [...]}.")
