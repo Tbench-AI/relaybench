@@ -29,7 +29,7 @@ from typing import Any
 from . import RELAY_SPEC_VERSION, RELAY_VERIFIER_VERSION
 from .drivers import CLI_HARNESSES, CliHarnessResult, run_cli_harness
 from .handoff import audit_handoff
-from .metrics import aggregate_task_trials, compute_relay_metrics, is_clean_pass, is_trial_valid
+from .metrics import aggregate_task_trials, compute_relay_metrics, is_clean_pass, is_recovery_pass, is_trial_valid
 from .models import ModelSpec, classify_specs, opaque_model_spec, resolve_model, verify_leg_identity
 from .providers import openai_compat
 from .providers.openrouter import (
@@ -72,6 +72,22 @@ from .worktree import (
 
 _LIVE_API_DRIVERS = frozenset({"openrouter", "openai-compat"})
 _CALIBRATION_DRIVERS = frozenset({"oracle", "nop"})
+
+DEFAULT_TIMEOUT_PROFILES: dict[str, dict[str, Any]] = {
+    "standard": {
+        "chain_timeout_sec": 18000.0,
+        "stage_timeout_sec": 3600.0,
+        "handoff_grace_sec": 0.0,
+        "allow_stage_recovery": False,
+    },
+    "long_horizon": {
+        "chain_timeout_sec": 57600.0,
+        "stage_timeout_min_sec": 3600.0,
+        "stage_timeout_max_sec": 14400.0,
+        "handoff_grace_sec": 300.0,
+        "allow_stage_recovery": True,
+    },
+}
 
 
 def _apply_file_blocks(
@@ -283,6 +299,8 @@ class _DriverContext:
     harness_spec: Any = None
     out_dir: Path | None = None
     run_id: str = ""
+    handoff_grace_sec: float = 0.0
+    handoff_path: str = "HANDOFF.md"
 
 
 @dataclass
@@ -306,6 +324,8 @@ class _StageOutcome:
     budget_halted: bool = False
     infrastructure_error: bool = False
     harness_record: dict[str, Any] | None = None
+    handoff_yielded: bool = False
+    grace_used: bool = False
 
     def fail(self, code: str, message: str) -> None:
         self.ok = False
@@ -349,11 +369,17 @@ def _run_driver_stage(
     remaining_budget_usd: float | None,
     worker_checkout: bool = False,
     artifact_prefix: Path | None = None,
+    stage_timeout_override: float | None = None,
+    handoff_grace_override: float | None = None,
+    handoff_path_override: str | None = None,
 ) -> _StageOutcome:
     """Run the configured driver once against `workspace`.
 
     `worker_checkout` marks a fan-out worker's worktree, whose root `.git` pointer file belongs to the relay.
     """
+    eff_timeout = ctx.stage_timeout_sec if stage_timeout_override is None else float(stage_timeout_override)
+    eff_grace = ctx.handoff_grace_sec if handoff_grace_override is None else float(handoff_grace_override)
+    eff_handoff_path = ctx.handoff_path if handoff_path_override is None else handoff_path_override
     outcome = _new_outcome(ctx.driver)
     if ctx.driver == "oracle":
         ok, out = _run_solve_script(
@@ -381,6 +407,7 @@ def _run_driver_stage(
                     workspace=workspace,
                     api_key=ctx.openrouter_api_key,
                     base_url=ctx.api_base_url,
+                    timeout_sec=eff_timeout,
                     protected_globs=protected_globs,
                     catalog_entry=ctx.catalog.get(spec.model_id),
                     remaining_budget_usd=remaining_budget_usd,
@@ -409,7 +436,7 @@ def _run_driver_stage(
             model_id=spec.model_id,
             instruction_path=instruction_path,
             workspace=workspace,
-            timeout_sec=ctx.stage_timeout_sec,
+            timeout_sec=eff_timeout,
         )
         if not ok:
             outcome.fail("CLI_ERROR", sanitize_public_error(out or "cli_stage_failed"))
@@ -420,7 +447,9 @@ def _run_driver_stage(
             instruction_path=instruction_path,
             instruction_text=instruction_path.read_text(encoding="utf-8"),
             workspace=workspace,
-            timeout_sec=ctx.stage_timeout_sec,
+            timeout_sec=eff_timeout,
+            handoff_grace_sec=eff_grace,
+            handoff_path=eff_handoff_path,
         )
         if artifact_prefix is not None:
             outcome.harness_record = _harness_record(result, ctx.out_dir, artifact_prefix)
@@ -434,6 +463,8 @@ def _run_driver_stage(
         outcome.accounting_complete = result.ok and None not in (
             outcome.cost_usd, outcome.prompt_tokens, outcome.completion_tokens,
         )
+        outcome.handoff_yielded = bool(getattr(result, "handoff_yielded", False))
+        outcome.grace_used = bool(getattr(result, "grace_used", False))
         if not result.ok:
             outcome.fail(result.error_code or "CLI_ERROR", result.error or "cli_stage_failed")
     return outcome
@@ -767,7 +798,11 @@ def run_evaluation(
     api_key: str | None = None,
     max_budget_usd: float | None = None,
     skip_preflight: bool = False,
-    stage_timeout_sec: float = 300.0,
+    stage_timeout_sec: float | None = None,
+    chain_timeout_sec: float | None = None,
+    handoff_grace_sec: float | None = None,
+    allow_stage_recovery: bool | None = None,
+    profile: str | None = None,
     out_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Run multi-trial evaluation with strict execution provenance, protected locks, and hard budget caps."""
@@ -785,14 +820,48 @@ def run_evaluation(
         raise ValueError("--base-url requires --driver openai-compat.")
     if trials < 1:
         raise ValueError("trials must be >= 1.")
-    if (
+    if profile is not None:
+        if not isinstance(profile, str) or not profile.strip():
+            raise ValueError(f"profile must be a non-empty string, got {profile!r}.")
+        profile = profile.strip()
+    if stage_timeout_sec is not None and (
         isinstance(stage_timeout_sec, bool)
         or not isinstance(stage_timeout_sec, (int, float))
         or not math.isfinite(stage_timeout_sec)
         or float(stage_timeout_sec) <= 0.0
     ):
         raise ValueError(f"stage_timeout_sec must be a finite positive number, got {stage_timeout_sec!r}.")
-    eff_stage_timeout = float(stage_timeout_sec)
+    if chain_timeout_sec is not None and (
+        isinstance(chain_timeout_sec, bool)
+        or not isinstance(chain_timeout_sec, (int, float))
+        or not math.isfinite(chain_timeout_sec)
+        or float(chain_timeout_sec) <= 0.0
+    ):
+        raise ValueError(f"chain_timeout_sec must be a finite positive number, got {chain_timeout_sec!r}.")
+    if handoff_grace_sec is not None and (
+        isinstance(handoff_grace_sec, bool)
+        or not isinstance(handoff_grace_sec, (int, float))
+        or not math.isfinite(handoff_grace_sec)
+        or float(handoff_grace_sec) < 0.0
+    ):
+        raise ValueError(f"handoff_grace_sec must be a finite non-negative number, got {handoff_grace_sec!r}.")
+    if allow_stage_recovery is not None and not isinstance(allow_stage_recovery, bool):
+        raise ValueError(f"allow_stage_recovery must be a boolean, got {allow_stage_recovery!r}.")
+    default_profile_cfg = DEFAULT_TIMEOUT_PROFILES.get(profile) if profile is not None else None
+    eff_stage_timeout = (
+        float(stage_timeout_sec)
+        if stage_timeout_sec is not None
+        else (
+            float(default_profile_cfg.get("stage_timeout_max_sec") or default_profile_cfg.get("stage_timeout_sec") or 300.0)
+            if default_profile_cfg is not None
+            else 300.0
+        )
+    )
+    eff_handoff_grace = (
+        float(handoff_grace_sec)
+        if handoff_grace_sec is not None
+        else (float(default_profile_cfg.get("handoff_grace_sec") or 0.0) if default_profile_cfg is not None else 0.0)
+    )
     if max_budget_usd is not None:
         if (
             isinstance(max_budget_usd, bool)
@@ -817,6 +886,12 @@ def run_evaluation(
 
     canonical_public = discover_suites(extra_dir=None)
     selected = select_suites(suite_selectors, extra_dir=extra_dir)
+    if profile is not None:
+        for meta in selected:
+            suite_profiles = meta.get("profiles") or {}
+            if profile not in suite_profiles and profile not in DEFAULT_TIMEOUT_PROFILES:
+                known = sorted(set(DEFAULT_TIMEOUT_PROFILES) | set(suite_profiles))
+                raise ValueError(f"Unknown timeout profile {profile!r} for suite `{meta['slug']}`. Available: {known}")
     if swarm_mode:
         for meta in selected:
             for st in meta["stages"]:
@@ -873,6 +948,7 @@ def run_evaluation(
         harness_spec=harness_spec,
         out_dir=out_dir,
         run_id=run_id,
+        handoff_grace_sec=eff_handoff_grace,
     )
     run_swarm = _SwarmSummary()
 
@@ -890,6 +966,27 @@ def run_evaluation(
     total_completion_tokens = 0
 
     for task_index, (meta, stage_models, resolved_specs) in enumerate(suite_model_plans, start=1):
+        suite_profiles = meta.get("profiles") or {}
+        profile_cfg = (
+            dict(suite_profiles.get(profile) or DEFAULT_TIMEOUT_PROFILES.get(profile) or {})
+            if profile is not None
+            else {}
+        )
+        trial_chain_timeout = (
+            float(chain_timeout_sec)
+            if chain_timeout_sec is not None
+            else (float(profile_cfg["chain_timeout_sec"]) if profile_cfg.get("chain_timeout_sec") is not None else None)
+        )
+        trial_handoff_grace = (
+            float(handoff_grace_sec)
+            if handoff_grace_sec is not None
+            else float(profile_cfg.get("handoff_grace_sec") or 0.0)
+        )
+        trial_allow_recovery = (
+            bool(allow_stage_recovery)
+            if allow_stage_recovery is not None
+            else bool(profile_cfg.get("allow_stage_recovery", False))
+        )
         trial_records: list[dict[str, Any]] = []
         with tempfile.TemporaryDirectory(prefix=f"relay_eval_{meta['slug']}_") as tmp_str:
             tmp_root = Path(tmp_str)
@@ -927,6 +1024,31 @@ def run_evaluation(
                             baseline_protected.setdefault(p_rel, p_hash)
 
                     leg_t0 = time.monotonic()
+                    elapsed_trial = leg_t0 - t0
+                    if stage_timeout_sec is not None:
+                        base_stage_cap = float(stage_timeout_sec)
+                    elif profile_cfg.get("stage_timeout_max_sec") is not None:
+                        base_stage_cap = float(profile_cfg["stage_timeout_max_sec"])
+                    elif profile_cfg.get("stage_timeout_sec") is not None:
+                        base_stage_cap = float(profile_cfg["stage_timeout_sec"])
+                    elif profile is not None and st.get("timeout_sec") is not None:
+                        base_stage_cap = float(st["timeout_sec"])
+                    else:
+                        base_stage_cap = 300.0
+
+                    chain_remaining: float | None = None
+                    if trial_chain_timeout is not None:
+                        chain_remaining = max(0.0, trial_chain_timeout - elapsed_trial)
+                        effective_leg_timeout = min(base_stage_cap, chain_remaining) if chain_remaining > 0.0 else 0.0
+                        effective_grace = (
+                            min(trial_handoff_grace, max(0.0, effective_leg_timeout - 1.0))
+                            if effective_leg_timeout > 1.0
+                            else 0.0
+                        )
+                    else:
+                        effective_leg_timeout = base_stage_cap
+                        effective_grace = trial_handoff_grace
+
                     remaining = max(0.0, max_budget_usd - cumulative_spend_usd) if max_budget_usd is not None else None
                     fanout_workers = _fanout_worker_count(st) if swarm_mode else 1
                     swarm_record: dict[str, Any] | None = None
@@ -938,7 +1060,13 @@ def run_evaluation(
                         except (OSError, SwarmGitError) as exc:
                             stage_git_error = sanitize_public_error(f"swarm_git_error: {exc}")
 
-                    if stage_git_error is not None:
+                    if chain_remaining is not None and chain_remaining <= 0.0:
+                        outcome = _new_outcome(driver)
+                        outcome.fail(
+                            "CHAIN_TIMEOUT",
+                            f"Chain timeout budget exhausted ({trial_chain_timeout:g}s).",
+                        )
+                    elif stage_git_error is not None:
                         outcome = _new_outcome(driver)
                         outcome.fail("SWARM_GIT_ERROR", stage_git_error)
                     elif driver in _LIVE_API_DRIVERS and (
@@ -987,6 +1115,9 @@ def run_evaluation(
                                 "artifacts", run_id, f"task-{task_index}",
                                 f"trial-{trial_idx + 1}", f"stage-{st_idx + 1}",
                             ),
+                            stage_timeout_override=effective_leg_timeout,
+                            handoff_grace_override=effective_grace,
+                            handoff_path_override=meta["handoff_path"],
                         )
 
                     stage_ok = outcome.ok
@@ -1128,6 +1259,15 @@ def run_evaluation(
                             "total_tests": grade["total_tests"],
                             "handoff_doc_score": ho_score,
                             "handoff_bytes": ho_bytes,
+                            "stage_timeout_sec": round(effective_leg_timeout, 3),
+                            **({} if chain_remaining is None else {"chain_remaining_sec": round(chain_remaining, 3)}),
+                            **({"handoff_yielded": True} if outcome.handoff_yielded else {}),
+                            **({"grace_used": True} if outcome.grace_used else {}),
+                            **(
+                                {"stumped_handoff": True}
+                                if (not stage_ok and not trial_ws_tainted and not trial_infra_error and st_idx < len(meta["stages"]) - 1)
+                                else {}
+                            ),
                             "cost_usd": None if harness_spec is not None and outcome.cost_usd is None else round(numeric_leg_cost, 6),
                             **({} if outcome.cost_millicents is None else {"cost_millicents": outcome.cost_millicents}),
                             "cost_source": outcome.cost_source,
@@ -1153,28 +1293,49 @@ def run_evaluation(
                 final_all_passed = bool(last_grade and last_grade.get("all_passed")) if trial_stages_ok else False
                 trial_clean_for_score = trial_graders_ok and trial_protected_ok and not trial_ws_tainted
                 final_score = leg_records[-1]["score"] if (leg_records and trial_clean_for_score) else 0.0
+                strict_all_legs_pass = (
+                    trial_graders_ok
+                    and trial_stages_ok
+                    and trial_protected_ok
+                    and final_all_passed
+                    and final_score >= 1.0 - 1e-9
+                )
+                raw_final_grade_score = (
+                    float(last_grade["score"])
+                    if (trial_clean_for_score and last_grade and last_grade.get("score") is not None)
+                    else 0.0
+                )
+                chain_recovery_pass = bool(
+                    trial_clean_for_score
+                    and last_grade
+                    and last_grade.get("all_passed")
+                    and raw_final_grade_score >= 1.0 - 1e-9
+                )
+                recovered_from_stump = bool(chain_recovery_pass and not strict_all_legs_pass)
                 trial_status = (
                     STATUS_INFRASTRUCTURE_ERROR
                     if not trial_graders_ok
                     else (
                         STATUS_PASS
-                        if (trial_stages_ok and trial_protected_ok and final_all_passed and final_score >= 1.0 - 1e-9)
-                        else STATUS_CANDIDATE_FAILURE
+                        if strict_all_legs_pass
+                        else (
+                            "RECOVERED_PASS"
+                            if (trial_allow_recovery and recovered_from_stump)
+                            else STATUS_CANDIDATE_FAILURE
+                        )
                     )
                 )
                 trial_rec: dict[str, Any] = {
                     "trial_index": trial_idx,
                     "final_score": final_score,
+                    "recovery_final_score": raw_final_grade_score,
                     "grader_ok": trial_graders_ok,
                     "protected_files_intact": trial_protected_ok,
                     "status": trial_status,
-                    "passed": (
-                        trial_graders_ok
-                        and trial_stages_ok
-                        and trial_protected_ok
-                        and final_all_passed
-                        and final_score >= 1.0 - 1e-9
-                    ),
+                    "passed": strict_all_legs_pass,
+                    "strict_all_legs_pass": strict_all_legs_pass,
+                    "chain_recovery_pass": chain_recovery_pass,
+                    "recovered_from_stump": recovered_from_stump,
                     "cost_usd": round(trial_cost, 6),
                     "duration_sec": round(time.monotonic() - t0, 3),
                     "legs": leg_records,
@@ -1248,6 +1409,11 @@ def run_evaluation(
     tasks_all_passed = sum(1 for r in task_results if bool(r.get("all_trials_passed")))
     overall["tasks_all_trials_passed"] = tasks_all_passed
     overall["task_level_all_k_rate"] = round(tasks_all_passed / float(tasks_executed), 4) if tasks_executed else 0.0
+    all_trials_flat = [t for r in task_results for t in r["trials"]]
+    rec_passes = sum(1 for t in all_trials_flat if is_recovery_pass(t))
+    overall["chain_recovery_passes"] = rec_passes
+    overall["chain_recovery_pass_rate"] = round(rec_passes / float(len(all_trials_flat)), 4) if all_trials_flat else 0.0
+    overall["recovered_from_stump_count"] = sum(1 for t in all_trials_flat if bool(t.get("recovered_from_stump")))
 
     created_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
@@ -1263,7 +1429,17 @@ def run_evaluation(
         "grader_sandbox": sandbox,
         "topology_actual": topology,
         "hard_context_reset": True,
+        "profile": profile,
+        "chain_timeout_sec": chain_timeout_sec if chain_timeout_sec is not None else (
+            float(default_profile_cfg["chain_timeout_sec"]) if default_profile_cfg and default_profile_cfg.get("chain_timeout_sec") is not None else None
+        ),
         "stage_timeout_sec": eff_stage_timeout,
+        "handoff_grace_sec": eff_handoff_grace,
+        "allow_stage_recovery": (
+            bool(allow_stage_recovery)
+            if allow_stage_recovery is not None
+            else (bool(default_profile_cfg.get("allow_stage_recovery", False)) if default_profile_cfg else False)
+        ),
         "all_packaged_suites": all_packaged_suites,
         "all_stages_executed_ok": all_stages_executed_ok,
         "all_protected_files_intact": all_protected_files_intact,
