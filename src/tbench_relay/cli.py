@@ -35,6 +35,7 @@ from .intent import (
 )
 from .magrpo import export_magrpo_jsonl
 from .models import MODEL_REGISTRY
+from .pareto import compute_pareto_frontier, render_pareto_markdown
 from .pr_comment import check_contracts, handoff_gate_passed, post_or_update_pr_comment, render_pr_comment
 from .providers.openrouter import DEFAULT_OPENROUTER_CHAT_URL
 from .report import (
@@ -510,6 +511,28 @@ def _cmd_contract(args: argparse.Namespace) -> int:
     return 0 if res["passed"] else 1
 
 
+def _cmd_pareto(args: argparse.Namespace) -> int:
+    candidates: list[dict[str, Any]] = []
+    for src in args.inputs:
+        raw = json.loads(Path(src).read_text(encoding="utf-8"))
+        if isinstance(raw, list):
+            candidates.extend(x for x in raw if isinstance(x, dict))
+        elif isinstance(raw, dict):
+            if "runs" in raw and isinstance(raw["runs"], list):
+                candidates.extend(x for x in raw["runs"] if isinstance(x, dict))
+            elif "summary" in raw and isinstance(raw["summary"], dict):
+                s = raw["summary"]
+                candidates.append({"label": s.get("target") or Path(src).stem, **s})
+            else:
+                candidates.append({"label": raw.get("target") or Path(src).stem, **raw})
+    rep = compute_pareto_frontier(candidates)
+    if args.format == "json":
+        _emit_output(json.dumps(rep, indent=2), args.out)
+    else:
+        _emit_output(render_pareto_markdown(rep), args.out)
+    return 0
+
+
 def _cmd_contract_graph(args: argparse.Namespace) -> int:
     paths = [Path(p) for p in args.path]
     graph = build_contract_graph(paths, engine=args.engine)
@@ -815,6 +838,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_au.add_argument("--format", choices=["terminal", "json"], default="terminal")
     p_au.add_argument("--out", help="Optional output file path.")
     p_au.set_defaults(func=_cmd_audit)
+
+    p_pa = sub.add_parser("pareto", help="Compute cost-vs-retention Pareto frontier across evaluation run JSONs.")
+    p_pa.add_argument("inputs", nargs="+", help="One or more evaluation/summary JSON paths.")
+    p_pa.add_argument("--format", choices=["markdown", "json"], default="markdown")
+    p_pa.add_argument("--out", help="Optional output file path.")
+    p_pa.set_defaults(func=_cmd_pareto)
 
     p_ah = sub.add_parser("analyze-handoff", help="Analyze HANDOFF.md token efficiency, section density, and cross-shift diffs.")
     p_ah.add_argument("path", help="Path to HANDOFF.md file.")
