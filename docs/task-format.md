@@ -1,4 +1,4 @@
-# RelayBench Task Format (`relay-0.1`)
+# RelayBench Task Format (`relay-0.1` / `relay-0.2`)
 
 A RelayBench suite is a self-contained directory containing:
 
@@ -37,6 +37,41 @@ parallel_workers = 2
 ```
 
 With the default `sequential` topology the same stage runs once in the shared workspace. Workers start from a git commit, so empty directories are not copied to them.
+
+## `relay-0.2` Long-Horizon Profiles & Ephemeral Cleanup
+
+A `relay-0.2` `task.toml` can declare named timeout profiles (`standard` and `long_horizon`) and per-stage `ephemeral_cleanup` paths that are deleted before the next shift begins so `HANDOFF.md` remains strictly load-bearing:
+
+```toml
+[relay]
+schema_version = "relay-0.2"
+
+[relay.profiles.standard]
+chain_timeout_sec = 18000
+stage_timeout_sec = 3600
+handoff_grace_sec = 0
+allow_stage_recovery = false
+
+[relay.profiles.long_horizon]
+chain_timeout_sec = 57600
+stage_timeout_min_sec = 3600
+stage_timeout_max_sec = 14400
+handoff_grace_sec = 300
+allow_stage_recovery = true
+
+[[relay.stages]]
+id = "02-downstream-shift"
+ephemeral_cleanup = ["ephemeral_s1"]
+inject_dir = "stages/02-downstream-shift/inject"
+```
+
+Run with heterogeneous per-stage models and quota-safe checkpoint/resume:
+
+```bash
+relaybench eval --suite ./my-relay-suite --driver codex --profile long_horizon \
+  --stage-models "1=gpt-6.3-astra,2=gpt-6.2-sol,3=gemini-neon" \
+  --checkpoint-dir ./ckpts --sandbox docker --out run.json
+```
 
 Generate a passing starter suite in one command:
 

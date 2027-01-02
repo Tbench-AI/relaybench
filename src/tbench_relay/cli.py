@@ -12,6 +12,7 @@ from typing import Any
 from . import __version__
 from .audit import audit_transcript, render_audit_terminal
 from .batch_audit import audit_transcript_directory, render_batch_audit_markdown
+from .checkpoint import EXIT_PAUSED_QUOTA
 from .crucible import verify_crucible_summary
 from .leaderboard import build_leaderboard_rows, render_leaderboard_markdown
 from .contracts import (
@@ -286,6 +287,7 @@ def _cmd_eval(args: argparse.Namespace) -> int:
         extra_dir=Path(args.dir) if args.dir else None,
         driver=args.driver,
         chain=chain,
+        stage_models=args.stage_models,
         trials=args.trials,
         sandbox=args.sandbox,
         topology=args.topology,
@@ -299,6 +301,8 @@ def _cmd_eval(args: argparse.Namespace) -> int:
         handoff_grace_sec=args.handoff_grace,
         allow_stage_recovery=args.allow_stage_recovery,
         profile=args.profile,
+        checkpoint_dir=Path(args.checkpoint_dir) if args.checkpoint_dir else None,
+        resume=bool(args.resume),
         out_dir=Path(args.out_dir) if args.out_dir else None,
     )
     if args.out or args.format == "json":
@@ -308,7 +312,7 @@ def _cmd_eval(args: argparse.Namespace) -> int:
         ov = report["overall"]
         lines = [
             f"RELAYBENCH   Evaluation {report['run_id']}",
-            f"             Driver={ex['driver_actual']}  Sandbox={ex['worker_sandbox']}  Coverage={ex['coverage']}  Provenance={ex['provenance']}",
+            f"             Driver={ex['driver_actual']}  Sandbox={ex['worker_sandbox']}  Coverage={ex['coverage']}  Provenance={ex['provenance']}  Status={ex.get('status', 'COMPLETED')}",
             f"             Mean Partial Credit={ov['mean_partial_credit'] * 100:.1f}%  Pass@1={ov['pass_at_1_rate'] * 100:.1f}%  Spend=${ex['total_spend_usd']:.4f}  Leaderboard Eligible={ex['leaderboard_eligible']}",
         ]
         if ex.get("chain_timeout_sec") is not None or ex.get("profile") or ov.get("recovered_from_stump_count"):
@@ -325,7 +329,7 @@ def _cmd_eval(args: argparse.Namespace) -> int:
                 f"  {t['slug']:<38}  mean={t['mean_partial_credit'] * 100:5.1f}%  pass@1={t['pass_at_1_rate'] * 100:5.1f}%  cost=${t['mean_cost_usd']:.4f}"
             )
         _emit_output("\n".join(lines) + "\n", None)
-    return 0
+    return EXIT_PAUSED_QUOTA if report["execution"].get("paused_quota") else 0
 
 
 def _cmd_route(args: argparse.Namespace) -> int:
@@ -858,6 +862,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ev.add_argument("--dir", help="Optional local suites directory.")
     p_ev.add_argument("--driver", choices=EVALUATION_DRIVERS, default="oracle")
     p_ev.add_argument("--chain", help="Comma-separated model IDs per stage. Use native IDs for CLI presets.")
+    p_ev.add_argument("--stage-models", default=None, help="Heterogeneous 1-indexed stage model overrides (e.g. 1=modelA,2=modelB,3=modelC).")
     p_ev.add_argument("--trials", type=int, default=1)
     p_ev.add_argument("--sandbox", choices=["local", "docker"], default="local")
     p_ev.add_argument(
@@ -876,6 +881,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ev.add_argument("--chain-timeout", type=float, default=None, help="Shared total wall-clock timeout across all stages of a trial in seconds (e.g. 57600 for 16h).")
     p_ev.add_argument("--handoff-grace", type=float, default=None, help="Soft grace window before hard kill to let a stumped stage flush HANDOFF.md (e.g. 300s).")
     p_ev.add_argument("--allow-stage-recovery", action="store_true", default=None, help="Mark recovered trials RECOVERED_PASS when final stage passes after an intermediate stump/timeout.")
+    p_ev.add_argument("--checkpoint-dir", default=None, help="Persist per-stage POSIX tar workspace snapshots and checkpoint.json for quota-safe resume.")
+    p_ev.add_argument("--resume", action="store_true", help="Resume an interrupted or PAUSED_QUOTA evaluation from --checkpoint-dir without repeating completed stages.")
     p_ev.add_argument("--format", choices=["terminal", "json"], default="terminal")
     p_ev.add_argument("--out", help="Write evaluation JSON artifact.")
     p_ev.add_argument("--out-dir", help="Write run_report.json and any CLI stage artifacts to this directory.")

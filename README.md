@@ -104,7 +104,7 @@ relaybench verify --suite ledger-settlement-relay --sandbox docker
 | `relaybench handoff lint HANDOFF.md --root .` | Lint byte cap, real file grounding, stale `file.py::symbol` references, contradictions, smuggling, and sleeper injections |
 | `relaybench handoff score HANDOFF.md --root . --explain` | Static `0–100` document quality score with per-criterion checklist |
 | `relaybench verify --all [--static] [--sandbox docker] [--max-crucible-jaccard 0.35]` | Run full 9-phase verification with structured unittest collection and Crucible oracle-independence Jaccard checks |
-| `relaybench eval --suite <slug> --driver oracle\|nop\|openrouter\|openai-compat\|cli\|codex\|aider\|openhands\|goose --trials 3 --stage-timeout 3600 [--topology swarm_worktree] --out run.json` (pass `--cli-template "..."` when `--driver cli`) | Run multi-trial hard-context-reset evaluation with per-leg `handoff_bytes` telemetry and explicit provenance |
+| `relaybench eval --suite <slug> --driver oracle\|nop\|openrouter\|openai-compat\|cli\|codex\|aider\|openhands\|goose [--profile standard\|long_horizon] [--stage-models 1=m1,2=m2] [--checkpoint-dir dir --resume] [--topology sequential\|swarm_worktree\|multi_repo] --out run.json` | Run multi-trial hard-context-reset evaluation with dual strict/recovery scoring, per-leg `handoff_bytes` telemetry, quota-safe checkpoint/resume (exit `42` on `PAUSED_QUOTA`), and explicit provenance |
 | `relaybench audit <transcript.jsonl> [--container <name>] [--protected-glob config/suite_spec.json]` | Audit JSONL agent transcripts for container escapes, network egress, hidden-artifact peeks, and protected-file tampering |
 | `relaybench route --suite <slug> --budget-usd 0.50 [--open-weights]` | Compute strictly binding C-A-F per-stage model routing plan |
 | `relaybench magrpo-export --input run.json --out rollouts.jsonl` | Export true newline-delimited JSONL group-relative advantage trajectories |
@@ -129,9 +129,44 @@ relaybench verify --suite ledger-settlement-relay --sandbox docker
 
 ---
 
-## `relay-0.2` 5-Stage Cross-Model Relay Standard
+## `relay-0.2` 5-Stage Cross-Model Relay Standard & Long-Horizon Flow
 
-The latest RelayBench `v6.0.0` benchmark family (`01–06`) enforces true heterogeneous 5-stage handoffs (`gpt-6.3-astra (max) -> gpt-6.2-sol (max) -> Gemini Neon (XHigh) -> Gemini Carbon (High) -> Gemini Hydrogen (XHigh)`, `3600s` per stage) with ephemeral stage-boundary contracts deleted between shifts, cryptographically signed load-bearing `HANDOFF.md` verified by `neg-handoff-ablated == 0`, and independent `alt-solution` token Jaccard `< 0.35`. See [docs/intent_coordination.md](docs/intent_coordination.md).
+Single-agent benchmarks (SWE-bench, Terminal-Bench) evaluate one uninterrupted model context over one problem statement. **RelayBench** evaluates **artifact-only continuity across hard context resets**:
+
+1. **Zero shared chat memory between stages:** Each stage executes in a fresh isolated `--network none` environment seeded only with `/workspace` files and `HANDOFF.md` (`<= 16 KiB`) transferred via POSIX tar snapshots with full dotfile purge.
+2. **Ephemeral stage-boundary contracts (`ephemeral_cleanup`):** Stage-local requirements (`ephemeral_s1/`, `ephemeral_s2/`) are deleted before downstream shifts begin, making `HANDOFF.md` mathematically load-bearing (verified by `neg-handoff-ablated == 0` and independent `alt-solution` token Jaccard `< 0.35`).
+3. **Timeout profiles (`--profile standard|long_horizon`):**
+   - `standard`: `18000s` (5h) total chain pool, `3600s` per stage, strict scoring.
+   - `long_horizon`: `57600s` (16h) shared chain pool, `3600s-14400s` per stage, `300s` soft handoff grace turn (`RELAYBENCH_HANDOFF_DEADLINE_FILE` / `RELAY_STUMP_YIELD`) so a stumped stage can flush `HANDOFF.md` cleanly before handoff.
+4. **Dual scoring (`strict_all_legs_pass` vs. `chain_recovery_pass`):** `strict_all_legs_pass` requires every leg and final chain to pass cleanly; `chain_recovery_pass` (`RECOVERED_PASS`) explicitly separates whether a downstream model recovered an intermediate stump without hiding the upstream failure.
+5. **Quota-safe checkpoint & resume (`--checkpoint-dir` / `--resume`):** Per-stage POSIX tar snapshots and atomic `checkpoint.json` state pause cleanly on structured quota/rate-limit errors (`PAUSED_QUOTA`, CLI exit code `42`, never false-positiving on token counts like `"output_tokens": 429`) and resume from the exact paused stage with preserved elapsed-time accounting.
+
+```bash
+# Heterogeneous 5-stage long-horizon relay with quota-safe checkpointing
+relaybench eval --suite ./my-5stage-suite --driver codex \
+  --profile long_horizon \
+  --stage-models "1=gpt-6.3-astra,2=gpt-6.2-sol,3=gemini-neon,4=gemini-carbon,5=gemini-hydrogen" \
+  --checkpoint-dir ./run_ckpts --sandbox docker --out run.json
+
+# Resume cleanly after a PAUSED_QUOTA (exit 42) without repeating completed stages
+relaybench eval --suite ./my-5stage-suite --driver codex \
+  --profile long_horizon --checkpoint-dir ./run_ckpts --resume --sandbox docker --out run.json
+```
+
+### Live `v6.0.0` 5-Model Heterogeneous Cross-Model Results
+
+Across our private held-out `v6.0.0` 5-stage scientific/systems relay suite (`S1 gpt-6.3-astra (max) -> S2 gpt-6.2-sol (max) -> S3 Gemini Neon (XHigh) -> S4 Gemini Carbon (High) -> S5 Gemini Hydrogen (XHigh)`, fresh `--network none` Docker container per stage, `long_horizon` profile, `13.21h` total wall-clock across 5 completed chains):
+
+| Task | Domain | Status | Strict Reward | Stages Passed | S1 Astra | S2 Sol | S3 Neon | S4 Carbon | S5 Hydrogen |
+|---|---|---|---|---:|:---:|:---:|:---:|:---:|:---:|
+| `01` `symplectic-orbital-od-relay` | Orbital Mechanics / GLRK4 + OD + Conjunction | Complete | **1** | 5/5 | PASS | PASS | PASS | PASS | PASS |
+| `02` `kalman-rts-gnss-relay` | Aerospace GNSS / Lie-SRIF + RTS + LAMBDA-PAR | Complete | **0** | 4/5 | PASS | FAIL | PASS | PASS | PASS |
+| `03` `lance-ivf-pq-compaction-relay` | Storage Engine / OPQ-IVF-PQ + MVCC-SSI | Complete | **0** | 3/5 | PASS | FAIL | FAIL | PASS | PASS |
+| `04` `raft-lease-fencing-relay` | Distributed Consensus / Raft Lease + Joint Cfg | `PAUSED_QUOTA` | - | 1/5 (paused S2@13) | PASS | PAUSED | - | - | - |
+| `05` `wasm-gasmeter-sandbox-relay` | Systems Security / WASM Gasmeter + Sandbox | Complete | **1** | 5/5 | PASS | PASS | PASS | PASS | PASS |
+| `06` `mna-powergrid-em-relay` | Power Grid / MNA + EM Transient + N-2 Audit | Complete | **1** | 5/5 | PASS | PASS | PASS | PASS | PASS |
+
+Key empirical finding: `gpt-6.3-astra` passed `6/6` Stage-1 architecture legs, while intermediate handoff drift on Stage 2 (`02`, `03`) either cascaded into Stage 3 (`03`: S2 FAIL -> S3 FAIL) or was contained downstream while still failing strict all-legs grading (`reward=0`). See [docs/scoring.md](docs/scoring.md) and [docs/intent_coordination.md](docs/intent_coordination.md).
 
 ## Run fan-out stages in parallel git worktrees
 
@@ -245,9 +280,9 @@ We actively need community PRs, new language/framework suites, harness adapters,
 
 | Repository | Focus | License | Live Page |
 | --- | --- | --- | --- |
-| [**Tbench-AI/relaybench**](https://github.com/Tbench-AI/relaybench) | Multi-agent coding handoff benchmark, `HANDOFF.md` linter, formal handoff contracts & 45-model budget router | Apache 2.0-NC | [relay.tbench.in](https://relay.tbench.in) |
-| [**Tbench-AI/redbox**](https://github.com/Tbench-AI/redbox) | Stdio MCP security firewall (`redbox.lock`), SARIF scanner & 8-vector SafePass@1 benchmark | Apache 2.0-NC | [redbox.tbench.in](https://redbox.tbench.in) |
-| [**Tbench-AI/zero**](https://github.com/Tbench-AI/zero) | Z3-verified multi-vendor GPU kernel compiler (CUDA `sm_90a` WGMMA, ROCm HIP, Metal 3.1, Vulkan, C11) with physical H100 benchmarks | Apache 2.0-NC | [tbench.in/zero](https://tbench.in/zero) |
+| [**Tbench-AI/relaybench**](https://github.com/Tbench-AI/relaybench) | Multi-agent coding handoff benchmark (`relay-0.2` long-horizon chains), `HANDOFF.md` linter, formal handoff contracts & 45-model budget router | Apache 2.0-NC | [relay.tbench.in](https://relay.tbench.in) |
+| [**Tbench-AI/redbox**](https://github.com/Tbench-AI/redbox) | Stdio & Streamable HTTP/SSE MCP security firewall (`redbox.lock`), SARIF scanner & 25-vector SafePass@1 benchmark | Apache 2.0-NC | [redbox.tbench.in](https://redbox.tbench.in) |
+| [**Tbench-AI/zero**](https://github.com/Tbench-AI/zero) | Z3-verified multi-vendor GPU kernel compiler (38 LLM/GPU kernels, CUDA `sm_86..sm_100`, ROCm HIP, Metal 3.1, Vulkan, C11) with physical H100 benchmarks | Apache 2.0-NC | [tbench.in/zero](https://tbench.in/zero) |
 
 ---
 

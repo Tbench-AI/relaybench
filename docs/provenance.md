@@ -32,11 +32,12 @@ Every `relaybench eval` output records an explicit execution contract:
 - `driver_actual`: `"oracle" | "nop" | "openrouter" | "openai-compat" | "cli" | "codex" | "aider" | "openhands" | "goose"`
 - `worker_sandbox`: `"local" | "docker" | "host" | "openrouter_api" | "openai_compat_api"` (`host` for CLI harnesses, `openrouter_api` for remote API driver)
 - `grader_sandbox`: `"local" | "docker"`
-- `topology_actual`: `"sequential" | "swarm_worktree"`, the topology requested for the run. In `swarm_worktree` runs, `swarm_fanout_stages` counts the stages that really fanned out, and `merge_conflicts_total`, `semantic_merge_scores` and `cleanup_deterministic` are recorded next to it.
+- `topology_actual`: `"sequential" | "swarm_worktree" | "multi_repo"`, the topology requested for the run. In `swarm_worktree` runs, `swarm_fanout_stages` counts the stages that really fanned out, and `merge_conflicts_total`, `semantic_merge_scores` and `cleanup_deterministic` are recorded next to it. In `multi_repo` runs, each repository declared under `repos` maintains its own SHA-256 protected-file baseline verified before and after grading.
+- `status`: `"COMPLETED"` or `"PAUSED_QUOTA"` (with `paused_quota: true` and CLI exit code `42`) when `--checkpoint-dir` pauses cleanly on a structured quota/rate-limit error; `resumed_from_checkpoint` records whether prior stages were restored from a POSIX tar checkpoint.
 - `provenance`: `"calibration"` for oracle/nop runs, `"live_verified"` ONLY for full-coverage Docker-isolated live API runs with 100% verified model identities, and `"unverified_local"` otherwise.
 - `leaderboard_eligible`: `true` strictly when `provenance == "live_verified"`.
 - `hard_context_reset`: `true` (every stage runs with a fresh context and only `/workspace` + `HANDOFF.md` survive between shifts).
-- `stage_timeout_sec`: configured per-leg wall-clock limit (default `300.0`; pass `--stage-timeout 3600` for 1-hour long-horizon shifts).
+- `profile`, `chain_timeout_sec`, `stage_timeout_sec`, `handoff_grace_sec`, `allow_stage_recovery`: active timeout profile and recovery policy (`standard` = `18000s` pool / `3600s` stage; `long_horizon` = `57600s` pool / `3600s-14400s` stage + `300s` handoff grace turn).
 
 A fan-out leg's `accounting_complete` and `identity_verified` are `true` only when they are true for every worker.
 

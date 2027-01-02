@@ -27,6 +27,14 @@ from pathlib import Path
 from typing import Any
 
 from . import RELAY_SPEC_VERSION, RELAY_VERIFIER_VERSION
+from .checkpoint import (
+    is_quota_error,
+    load_checkpoint,
+    parse_stage_models,
+    restore_workspace_tar,
+    save_checkpoint_atomic,
+    save_workspace_tar,
+)
 from .drivers import CLI_HARNESSES, CliHarnessResult, run_cli_harness
 from .handoff import audit_handoff
 from .metrics import aggregate_task_trials, compute_relay_metrics, is_clean_pass, is_recovery_pass, is_trial_valid
@@ -53,6 +61,7 @@ from .verify import (
     _coerce_text,
     _copy_inject_dir,
     _ensure_posix_readable,
+    _hash_multi_repo_protected_files,
     _hash_protected_files,
     _run_solve_script,
     _safe_local_env,
@@ -790,6 +799,7 @@ def run_evaluation(
     extra_dir: Path | None = None,
     driver: str = "oracle",
     chain: Sequence[str] = (),
+    stage_models: str | None = None,
     trials: int = 1,
     sandbox: str = "local",
     topology: str = "sequential",
@@ -804,6 +814,8 @@ def run_evaluation(
     handoff_grace_sec: float | None = None,
     allow_stage_recovery: bool | None = None,
     profile: str | None = None,
+    checkpoint_dir: Path | None = None,
+    resume: bool = False,
     out_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Run multi-trial evaluation with strict execution provenance, protected locks, and hard budget caps."""
@@ -879,14 +891,23 @@ def run_evaluation(
         _render_cli_args(
             cli_template, model_id="model", workspace=Path("workspace"), instruction_path=Path("instruction.md")
         )
-    if topology not in {"sequential", "swarm_worktree"}:
+    if resume and checkpoint_dir is None:
+        raise ValueError("--resume requires --checkpoint-dir.")
+    if topology not in {"sequential", "swarm_worktree", "multi_repo"}:
         raise ValueError(f"Unsupported topology: {topology!r}")
     swarm_mode = topology == "swarm_worktree"
+    multi_repo_mode = topology == "multi_repo"
     if swarm_mode:
         verify_git_worktree_support()
 
     canonical_public = discover_suites(extra_dir=None)
     selected = select_suites(suite_selectors, extra_dir=extra_dir)
+    if multi_repo_mode:
+        for meta in selected:
+            if not (meta.get("repos") or meta.get("topology") == "multi_repo"):
+                raise ValueError(
+                    f"Suite `{meta['slug']}` does not declare multi_repo repositories for `--topology multi_repo`."
+                )
     if profile is not None:
         for meta in selected:
             suite_profiles = meta.get("profiles") or {}
@@ -905,17 +926,15 @@ def run_evaluation(
     suite_model_plans: list[tuple[dict[str, Any], list[str], list[Any]]] = []
     unique_models: list[str] = []
     for meta in selected:
-        stage_models = list(chain) if chain else list(meta["default_chain"])
-        if not stage_models:
+        base_chain = list(chain) if chain else list(meta["default_chain"])
+        if not base_chain:
             raise ValueError(f"Suite `{meta['slug']}` has no default_chain and no --chain was supplied.")
-        if len(stage_models) < len(meta["stages"]):
-            stage_models.extend([stage_models[-1]] * (len(meta["stages"]) - len(stage_models)))
-        stage_models = stage_models[: len(meta["stages"])]
+        resolved_stage_models = parse_stage_models(stage_models, base_chain, len(meta["stages"]))
         if driver == "openai-compat" or harness_spec is not None:
-            resolved_specs = [opaque_model_spec(m) for m in stage_models]
+            resolved_specs = [opaque_model_spec(m) for m in resolved_stage_models]
         else:
-            resolved_specs = [resolve_model(m, allow_unregistered_provider_slug=True) for m in stage_models]
-        suite_model_plans.append((meta, stage_models, resolved_specs))
+            resolved_specs = [resolve_model(m, allow_unregistered_provider_slug=True) for m in resolved_stage_models]
+        suite_model_plans.append((meta, resolved_stage_models, resolved_specs))
         for sp in resolved_specs:
             if sp.model_id not in unique_models:
                 unique_models.append(sp.model_id)
@@ -963,10 +982,12 @@ def run_evaluation(
     total_trials_completed = 0
     cumulative_spend_usd = 0.0
     budget_exhausted = False
+    any_paused_quota = False
+    any_resumed_from_checkpoint = False
     total_prompt_tokens = 0
     total_completion_tokens = 0
 
-    for task_index, (meta, stage_models, resolved_specs) in enumerate(suite_model_plans, start=1):
+    for task_index, (meta, resolved_stage_models, resolved_specs) in enumerate(suite_model_plans, start=1):
         suite_profiles = meta.get("profiles") or {}
         profile_cfg = (
             dict(suite_profiles.get(profile) or DEFAULT_TIMEOUT_PROFILES.get(profile) or {})
@@ -1006,27 +1027,85 @@ def run_evaluation(
                 trial_swarm = _SwarmSummary()
 
                 baseline_protected = _hash_protected_files(ws, meta["protected_globs"])
+                meta_repos = list(meta.get("repos") or ())
+                baseline_repo_protected = _hash_multi_repo_protected_files(ws, meta_repos) if meta_repos else {}
                 leg_records: list[dict[str, Any]] = []
                 trial_cost = 0.0
                 trial_protected_ok = True
                 trial_ws_tainted = False
                 trial_infra_error = False
+                trial_paused_quota = False
                 trial_completed = True
                 trial_error: str | None = None
                 last_grade: dict[str, Any] | None = None
+                prior_elapsed_sec = 0.0
+
+                trial_ckpt_dir = (
+                    (Path(checkpoint_dir) / meta["slug"] / f"trial_{trial_idx}")
+                    if checkpoint_dir is not None
+                    else None
+                )
+                trial_ckpt_file = (trial_ckpt_dir / "checkpoint.json") if trial_ckpt_dir is not None else None
+                completed_stage_indices: set[int] = set()
+                saved_legs_by_idx: dict[int, dict[str, Any]] = {}
+                restored_before_stage = False
+
+                if resume and trial_ckpt_file is not None and trial_ckpt_file.is_file():
+                    ckpt_data = load_checkpoint(trial_ckpt_file)
+                    any_resumed_from_checkpoint = True
+                    completed_stage_indices = {int(i) for i in ckpt_data.get("completed_stages") or ()}
+                    for slg in ckpt_data.get("legs") or ():
+                        if isinstance(slg, Mapping) and "stage_index" in slg:
+                            saved_legs_by_idx[int(slg["stage_index"])] = dict(slg)
+                    prior_elapsed_sec = float(ckpt_data.get("elapsed_sec") or 0.0)
+                    trial_cost = float(ckpt_data.get("trial_cost") or 0.0)
+                    cumulative_spend_usd += trial_cost
+                    if isinstance(ckpt_data.get("baseline_protected"), Mapping):
+                        baseline_protected.update(
+                            {str(k): str(v) for k, v in ckpt_data["baseline_protected"].items()}
+                        )
+                    if isinstance(ckpt_data.get("baseline_repo_protected"), Mapping):
+                        for rk, rv in ckpt_data["baseline_repo_protected"].items():
+                            if isinstance(rv, Mapping):
+                                baseline_repo_protected.setdefault(str(rk), {}).update(
+                                    {str(k): str(v) for k, v in rv.items()}
+                                )
+                    if isinstance(ckpt_data.get("last_grade"), Mapping):
+                        last_grade = dict(ckpt_data["last_grade"])
 
                 for st_idx, (st, spec) in enumerate(zip(meta["stages"], resolved_specs)):
-                    if trial_ws_tainted or trial_infra_error:
+                    if trial_ws_tainted or trial_infra_error or trial_paused_quota:
                         trial_completed = False
                         break
+                    if st_idx in completed_stage_indices and st_idx in saved_legs_by_idx:
+                        saved_leg = dict(saved_legs_by_idx[st_idx])
+                        saved_leg.pop("stage_index", None)
+                        leg_records.append(saved_leg)
+                        continue
+                    if (
+                        resume
+                        and not restored_before_stage
+                        and trial_ckpt_dir is not None
+                        and st_idx > 0
+                        and (st_idx - 1) in completed_stage_indices
+                    ):
+                        prev_tar = trial_ckpt_dir / f"stage_{st_idx - 1}_handoff.tar"
+                        restore_workspace_tar(ws, prev_tar)
+                        _ensure_posix_readable(ws)
+                        restored_before_stage = True
                     ephemeral_deleted = _apply_ephemeral_cleanup(ws, st.get("ephemeral_cleanup"))
                     if st.get("inject_dir"):
                         _copy_inject_dir(suite_dir / st["inject_dir"], ws)
                         for p_rel, p_hash in _hash_protected_files(ws, meta["protected_globs"]).items():
                             baseline_protected.setdefault(p_rel, p_hash)
+                        if meta_repos:
+                            for rk, rv in _hash_multi_repo_protected_files(ws, meta_repos).items():
+                                dst_map = baseline_repo_protected.setdefault(rk, {})
+                                for p_rel, p_hash in rv.items():
+                                    dst_map.setdefault(p_rel, p_hash)
 
                     leg_t0 = time.monotonic()
-                    elapsed_trial = leg_t0 - t0
+                    elapsed_trial = prior_elapsed_sec + (leg_t0 - t0)
                     if stage_timeout_sec is not None:
                         base_stage_cap = float(stage_timeout_sec)
                     elif profile_cfg.get("stage_timeout_max_sec") is not None:
@@ -1089,7 +1168,7 @@ def run_evaluation(
                             driver_ctx,
                             stage=st,
                             stage_index=st_idx,
-                            requested_model=stage_models[st_idx],
+                            requested_model=resolved_stage_models[st_idx],
                             spec=spec,
                             suite_dir=suite_dir,
                             workspace=ws,
@@ -1125,6 +1204,46 @@ def run_evaluation(
                     stage_ok = outcome.ok
                     stage_error = outcome.error
                     stage_error_code = outcome.error_code
+                    if (
+                        not stage_ok
+                        and trial_ckpt_dir is not None
+                        and trial_ckpt_file is not None
+                        and is_quota_error(stage_error_code, stage_error)
+                    ):
+                        trial_paused_quota = True
+                        any_paused_quota = True
+                        trial_completed = False
+                        all_stages_executed_ok = False
+                        if not trial_error:
+                            trial_error = stage_error
+                        total_prompt_tokens += int(outcome.prompt_tokens or 0)
+                        total_completion_tokens += int(outcome.completion_tokens or 0)
+                        cumulative_spend_usd += float(outcome.cost_usd or 0.0)
+                        trial_cost += float(outcome.cost_usd or 0.0)
+                        if not outcome.workspace_tainted:
+                            save_workspace_tar(ws, trial_ckpt_dir / f"stage_{st_idx}_paused.tar")
+                        save_checkpoint_atomic(
+                            trial_ckpt_file,
+                            {
+                                "slug": meta["slug"],
+                                "trial_index": trial_idx,
+                                "status": "PAUSED_QUOTA",
+                                "paused_stage": st_idx,
+                                "paused_stage_id": st["id"],
+                                "paused_reason": sanitize_public_error(stage_error or "quota_exhausted"),
+                                "completed_stages": sorted(completed_stage_indices),
+                                "legs": [
+                                    {"stage_index": i, **lg}
+                                    for i, lg in enumerate(leg_records)
+                                ],
+                                "elapsed_sec": round(prior_elapsed_sec + (time.monotonic() - t0), 3),
+                                "trial_cost": round(trial_cost, 6),
+                                "baseline_protected": baseline_protected,
+                                "baseline_repo_protected": baseline_repo_protected,
+                                "last_grade": last_grade,
+                            },
+                        )
+                        break
                     if not stage_ok:
                         all_stages_executed_ok = False
                     if outcome.workspace_tainted:
@@ -1160,7 +1279,10 @@ def run_evaluation(
 
                     if not trial_ws_tainted:
                         after_protected = _hash_protected_files(ws, meta["protected_globs"])
-                        if after_protected != baseline_protected:
+                        after_repo_protected = (
+                            _hash_multi_repo_protected_files(ws, meta_repos) if meta_repos else {}
+                        )
+                        if after_protected != baseline_protected or after_repo_protected != baseline_repo_protected:
                             stage_protected_ok = False
                             stage_ok = False
                             stage_error = "protected_files_modified"
@@ -1172,7 +1294,7 @@ def run_evaluation(
                         all_protected_files_intact = False
 
                     identity = verify_leg_identity(
-                        requested_model=stage_models[st_idx],
+                        requested_model=resolved_stage_models[st_idx],
                         resolved_model=spec.model_id,
                         returned_model=outcome.returned_model,
                         driver=driver,
@@ -1202,7 +1324,13 @@ def run_evaluation(
                             sandbox=sandbox,
                         )
                         # Re-check protected files AFTER grading too (catches local import-time mutations!)
-                        if _hash_protected_files(ws, meta["protected_globs"]) != baseline_protected:
+                        after_grade_repo_protected = (
+                            _hash_multi_repo_protected_files(ws, meta_repos) if meta_repos else {}
+                        )
+                        if (
+                            _hash_protected_files(ws, meta["protected_globs"]) != baseline_protected
+                            or after_grade_repo_protected != baseline_repo_protected
+                        ):
                             stage_protected_ok = False
                             trial_protected_ok = False
                             all_protected_files_intact = False
@@ -1285,6 +1413,30 @@ def run_evaluation(
                         }
                     )
 
+                    if trial_ckpt_dir is not None and trial_ckpt_file is not None and not trial_ws_tainted:
+                        save_workspace_tar(ws, trial_ckpt_dir / f"stage_{st_idx}_handoff.tar")
+                        completed_stage_indices.add(st_idx)
+                        save_checkpoint_atomic(
+                            trial_ckpt_file,
+                            {
+                                "slug": meta["slug"],
+                                "trial_index": trial_idx,
+                                "status": "COMPLETED" if st_idx == len(meta["stages"]) - 1 else "IN_PROGRESS",
+                                "paused_stage": None,
+                                "paused_reason": None,
+                                "completed_stages": sorted(completed_stage_indices),
+                                "legs": [
+                                    {"stage_index": i, **lg}
+                                    for i, lg in enumerate(leg_records)
+                                ],
+                                "elapsed_sec": round(prior_elapsed_sec + (time.monotonic() - t0), 3),
+                                "trial_cost": round(trial_cost, 6),
+                                "baseline_protected": baseline_protected,
+                                "baseline_repo_protected": baseline_repo_protected,
+                                "last_grade": last_grade,
+                            },
+                        )
+
                 trial_graders_ok = (
                     len(leg_records) == len(meta["stages"])
                     and all(bool(lg["grader_ok"]) for lg in leg_records)
@@ -1316,31 +1468,35 @@ def run_evaluation(
                 )
                 recovered_from_stump = bool(chain_recovery_pass and not strict_all_legs_pass)
                 trial_status = (
-                    STATUS_INFRASTRUCTURE_ERROR
-                    if not trial_graders_ok
+                    "PAUSED_QUOTA"
+                    if trial_paused_quota
                     else (
-                        STATUS_PASS
-                        if strict_all_legs_pass
+                        STATUS_INFRASTRUCTURE_ERROR
+                        if not trial_graders_ok
                         else (
-                            "RECOVERED_PASS"
-                            if (trial_allow_recovery and recovered_from_stump)
-                            else STATUS_CANDIDATE_FAILURE
+                            STATUS_PASS
+                            if strict_all_legs_pass
+                            else (
+                                "RECOVERED_PASS"
+                                if (trial_allow_recovery and recovered_from_stump)
+                                else STATUS_CANDIDATE_FAILURE
+                            )
                         )
                     )
                 )
                 trial_rec: dict[str, Any] = {
                     "trial_index": trial_idx,
-                    "final_score": final_score,
-                    "recovery_final_score": raw_final_grade_score,
-                    "grader_ok": trial_graders_ok,
+                    "final_score": 0.0 if trial_paused_quota else final_score,
+                    "recovery_final_score": 0.0 if trial_paused_quota else raw_final_grade_score,
+                    "grader_ok": False if trial_paused_quota else trial_graders_ok,
                     "protected_files_intact": trial_protected_ok,
                     "status": trial_status,
-                    "passed": strict_all_legs_pass,
-                    "strict_all_legs_pass": strict_all_legs_pass,
-                    "chain_recovery_pass": chain_recovery_pass,
-                    "recovered_from_stump": recovered_from_stump,
+                    "passed": False if trial_paused_quota else strict_all_legs_pass,
+                    "strict_all_legs_pass": False if trial_paused_quota else strict_all_legs_pass,
+                    "chain_recovery_pass": False if trial_paused_quota else chain_recovery_pass,
+                    "recovered_from_stump": False if trial_paused_quota else recovered_from_stump,
                     "cost_usd": round(trial_cost, 6),
-                    "duration_sec": round(time.monotonic() - t0, 3),
+                    "duration_sec": round(prior_elapsed_sec + (time.monotonic() - t0), 3),
                     "legs": leg_records,
                     **(trial_swarm.to_dict() if swarm_mode else {}),
                 }
@@ -1452,6 +1608,9 @@ def run_evaluation(
         "max_budget_usd": max_budget_usd,
         "total_spend_usd": round(cumulative_spend_usd, 6),
         "budget_exhausted": budget_exhausted,
+        "status": "PAUSED_QUOTA" if any_paused_quota else "COMPLETED",
+        "paused_quota": any_paused_quota,
+        "resumed_from_checkpoint": any_resumed_from_checkpoint,
         "total_prompt_tokens": total_prompt_tokens,
         "total_completion_tokens": total_completion_tokens,
         "provenance": provenance,

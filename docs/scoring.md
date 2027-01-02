@@ -13,6 +13,19 @@ RelayBench enforces a single unambiguous numeric contract across CLI, JSON expor
 4. **Static `HANDOFF.md` score vs. downstream retention:** `relaybench handoff score` measures *static document quality* (`0–100`: byte budget, required sections, file existence under `--root`, verification command evidence, anti-smuggling, and prompt-injection hygiene). Measuring downstream retention requires running paired multi-leg evaluations with `relaybench eval`.
 5. **Per-leg handoff byte telemetry:** Every evaluated leg records `handoff_bytes` alongside `handoff_doc_score` so downstream consumers can correlate handoff compactness and transfer rate.
 6. **Crucible oracle independence:** Phase 8 of `relaybench verify` computes `oracle_token_jaccard` (normalized Python lexical token overlap between combined stage oracle scripts and each `crucible/valid` solution). Passing `--max-crucible-jaccard 0.35` (or setting `max_crucible_jaccard` in `task.toml`) enforces strict implementation independence.
+7. **Dual scoring for long-horizon stumped handoffs (`relay-0.2`):**
+   - `strict_all_legs_pass` (`passed`): `true` only when every leg and the final cumulative suite pass with intact protected files and zero infrastructure errors.
+   - `chain_recovery_pass` (`RECOVERED_PASS`): `true` when the final cumulative workspace passes `100%` with intact protected files even after an intermediate stage timed out or yielded a stumped handoff (`stumped_handoff: true`, `recovered_from_stump: true`). Protected-file tampering or workspace safety violations fail **both** metrics unconditionally.
+   - `PAUSED_QUOTA` (exit code `42` with `--checkpoint-dir`): pauses a trial cleanly on structured quota/rate-limit errors without counting as a candidate failure or losing completed upstream stages, enabling exact-budget `--resume`.
+
+## Timeout Profiles (`standard` vs. `long_horizon`)
+
+| Profile | `chain_timeout_sec` | Stage Cap | `handoff_grace_sec` | `allow_stage_recovery` |
+|---|---:|---:|---:|:---:|
+| `standard` | `18000` (5h) | `3600s` (1h) | `0s` | `false` |
+| `long_horizon` | `57600` (16h) | `3600s-14400s` (1h-4h) | `300s` (5m) | `true` |
+
+During `long_horizon` runs, `RELAYBENCH_HANDOFF_DEADLINE_FILE` signals the active harness when the soft grace window begins so a stumped stage can flush `HANDOFF.md` (`RELAY_STUMP_YIELD`) before handoff. On `--resume`, previously elapsed chain time is subtracted from `chain_timeout_sec` so pausing never extends the shared horizon budget.
 
 ## Swarm worktree merges
 
